@@ -11,7 +11,7 @@ import {
   getTransportStopNames,
   gradeCodeFromLabel,
   normalizeTransportName,
-} from './src/data/transportRoutes';
+} from './src/data/transportRoutes.js';
 
 import 'dotenv/config';
 
