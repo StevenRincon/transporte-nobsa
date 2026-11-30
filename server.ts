@@ -2,7 +2,7 @@ import express, { Request, Response, NextFunction } from 'express';
 import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
-import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'crypto';
+import { createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'crypto';
 import jwt from 'jsonwebtoken';
 import { MongoClient, type Collection } from 'mongodb';
 import nodemailer from 'nodemailer';
@@ -12,6 +12,8 @@ import {
   gradeCodeFromLabel,
   normalizeTransportName,
 } from './src/data/transportRoutes.js';
+import { generateInscriptionPDF } from './src/utils/pdfGenerator.js';
+import type { Inscription } from './src/types/index.js';
 
 import 'dotenv/config';
 
@@ -336,7 +338,8 @@ function getInitialData() {
     grades: INITIAL_GRADES,
     users: initialUsers,
     inscriptions: [],
-    auditLogs: initialAuditLogs
+    auditLogs: initialAuditLogs,
+    emailCampaigns: [],
   };
 }
 
@@ -356,6 +359,23 @@ interface DbSchema {
   users: any[];
   inscriptions: any[];
   auditLogs: any[];
+  emailCampaigns: EmailCampaign[];
+}
+
+interface EmailCampaign {
+  id: string;
+  type: 'notice' | 'receipt';
+  createdAt: string;
+  createdBy: string;
+  recipientIds: string[];
+  nextIndex: number;
+  sentCount: number;
+  failedCount: number;
+  failedInscriptionIds: string[];
+  status: 'RUNNING' | 'COMPLETED';
+  lockUntil?: number;
+  processing?: { index: number; inscriptionId: string };
+  completedAt?: string;
 }
 
 type StoredDbSchema = DbSchema & { _id: string };
@@ -392,7 +412,8 @@ function normalizeDatabase(parsed: unknown): DbSchema {
           return inscription;
         })
       : [],
-    auditLogs: Array.isArray(data.auditLogs) ? data.auditLogs : structuredClone(defaults.auditLogs)
+    auditLogs: Array.isArray(data.auditLogs) ? data.auditLogs : structuredClone(defaults.auditLogs),
+    emailCampaigns: Array.isArray(data.emailCampaigns) ? data.emailCampaigns : [],
   };
 }
 
@@ -643,6 +664,18 @@ function getSmtpSettings() {
   };
 }
 
+function createMailTransporter(settings: NonNullable<ReturnType<typeof getSmtpSettings>>) {
+  if (settings.provider === 'gmail') {
+    return nodemailer.createTransport({ service: 'gmail', auth: settings.auth });
+  }
+  return nodemailer.createTransport({
+    host: settings.host,
+    port: settings.port,
+    secure: settings.secure,
+    auth: settings.auth,
+  });
+}
+
 app.post('/api/public/inscriptions/edit/request-code', asyncHandler(async (req, res) => {
   const db = getRequestDatabase(req);
   res.setHeader('Cache-Control', 'no-store');
@@ -687,15 +720,7 @@ app.post('/api/public/inscriptions/edit/request-code', asyncHandler(async (req, 
   await saveDatabase(db);
 
   try {
-    const transporter = smtp.provider === 'gmail'
-      ? nodemailer.createTransport({ service: 'gmail', auth: smtp.auth })
-      : nodemailer.createTransport({
-          host: smtp.host,
-          port: smtp.port,
-          secure: smtp.secure,
-          auth: smtp.auth,
-        });
-    await transporter.sendMail({
+    await createMailTransporter(smtp).sendMail({
       from: smtp.from,
       to: record.guardian.email,
       subject: 'Código para editar la inscripción de transporte escolar 2027',
@@ -1482,6 +1507,315 @@ app.get('/api/admin/audit-logs', authenticateToken, (req: AuthRequest, res: Resp
   const db = getRequestDatabase(req);
   res.json({ logs: db.auditLogs.slice(0, 100) });
 });
+
+function requireStaff(req: AuthRequest, res: Response, next: NextFunction) {
+  if (!req.user || !['ADMIN', 'FUNCIONARIO'].includes(req.user.role)) {
+    return res.status(403).json({ error: 'Esta opción está disponible únicamente para personal autorizado.' });
+  }
+  next();
+}
+
+function isValidEmail(value: unknown): value is string {
+  return typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
+}
+
+function getCommunicationContent(type: 'notice' | 'receipt', test = false) {
+  const searchUrl = `${(process.env.PUBLIC_APP_URL || 'https://transporte-nobsa.vercel.app').trim().replace(/\/+$/, '')}/#buscar-comprobante`;
+  if (type === 'notice') {
+    const testNotice = test ? '<p><strong>Correo de prueba:</strong> este mensaje no es una notificación oficial.</p>' : '';
+    return {
+      subject: test ? 'Prueba de correo - Transporte Escolar Nobsa 2027' : 'Información sobre su inscripción de Transporte Escolar 2027',
+      text: [
+        test ? 'CORREO DE PRUEBA' : 'Buen día, acudiente.',
+        'Ya está disponible la opción para descargar el comprobante de inscripción del Programa de Transporte Escolar 2027.',
+        `Ingrese a ${searchUrl} y escriba el número de documento del estudiante para realizar la búsqueda y descarga.`,
+        'También puede solicitar modificaciones a la información de la inscripción. Para autorizar el cambio, se enviará un código de verificación al correo electrónico registrado del acudiente; deberá ingresar ese código antes de editar.',
+        'Atentamente, Alcaldía Municipal de Nobsa.',
+      ].join('\n\n'),
+      html: `<p>${test ? '<strong>Correo de prueba: este mensaje no es una notificación oficial.</strong>' : 'Buen día, acudiente.'}</p><p>Ya está disponible la opción para descargar el comprobante de inscripción del Programa de Transporte Escolar 2027.</p><p>Ingrese a <a href="${searchUrl}">Buscar y descargar comprobante</a> y escriba el número de documento del estudiante para realizar la búsqueda y descarga.</p><p>También puede solicitar modificaciones a la información de la inscripción. Para autorizar el cambio, se enviará un código de verificación al correo electrónico registrado del acudiente; deberá ingresar ese código antes de editar.</p><p>Atentamente,<br>Alcaldía Municipal de Nobsa</p>`,
+    };
+  }
+
+  const testNotice = test
+    ? '<p><strong>Correo de prueba:</strong> el PDF adjunto es ficticio y no corresponde a una inscripción real.</p>'
+    : '';
+  return {
+    subject: test ? 'Prueba de comprobante PDF - Transporte Escolar Nobsa 2027' : 'Comprobante de inscripción - Transporte Escolar Nobsa 2027',
+    text: [
+      test ? 'CORREO DE PRUEBA: se adjunta un comprobante ficticio.' : 'Buen día, acudiente. Adjuntamos el comprobante de inscripción del estudiante.',
+      'Recuerde llevar este documento impreso y firmado a la oficina de la Secretaría de la Mujer y Programas Sociales de la Alcaldía Municipal de Nobsa, frente al cementerio.',
+      'Si ya realizó la descarga y llevó el documento, haga caso omiso de este mensaje.',
+      `Puede consultar nuevamente el comprobante en ${searchUrl} con el número de documento del estudiante.`,
+      'Atentamente, Alcaldía Municipal de Nobsa.',
+    ].join('\n\n'),
+    html: `<p>${test ? 'Correo de prueba: se adjunta un comprobante ficticio.' : 'Buen día, acudiente. Adjuntamos el comprobante de inscripción del estudiante.'}</p>${testNotice}<p>Recuerde llevar este documento impreso y firmado a la oficina de la Secretaría de la Mujer y Programas Sociales de la Alcaldía Municipal de Nobsa, frente al cementerio.</p><p><strong>Si ya realizó la descarga y llevó el documento, haga caso omiso de este mensaje.</strong></p><p>Puede consultar nuevamente el comprobante en <a href="${searchUrl}">este enlace</a> con el número de documento del estudiante.</p><p>Atentamente,<br>Alcaldía Municipal de Nobsa</p>`,
+  };
+}
+
+function createTestInscription(): Inscription {
+  const now = new Date().toISOString();
+  return {
+    id: 'NOBSA-2027-TRP-PRUEBA',
+    status: 'CONTINUA',
+    student: {
+      id: 'std-prueba',
+      fullName: 'ESTUDIANTE DE PRUEBA',
+      documentType: 'Tarjeta de identidad',
+      documentNumber: '0000000000',
+      institution: 'Institución Educativa de Prueba',
+      grade: 'Primero',
+      hasSisben: false,
+      busStopId: 'stop-prueba',
+      busStopName: 'Paradero de prueba',
+      vigencia: 2027,
+      createdAt: now,
+    },
+    guardian: {
+      id: 'grd-prueba',
+      fullName: 'ACUDIENTE DE PRUEBA',
+      documentType: 'Cédula de ciudadanía',
+      documentNumber: '0000000000',
+      hasSisben: false,
+      email: 'prueba@example.com',
+      phone: '3000000000',
+    },
+    createdAt: now,
+  };
+}
+
+function getCampaignSummary(campaign: EmailCampaign) {
+  return {
+    id: campaign.id,
+    type: campaign.type,
+    status: campaign.status,
+    total: campaign.recipientIds.length,
+    sentCount: campaign.sentCount,
+    failedCount: campaign.failedCount,
+    nextIndex: campaign.nextIndex,
+  };
+}
+
+const EMAIL_CAMPAIGN_BATCH_SIZE = 5;
+const EMAIL_CAMPAIGN_LOCK_MS = 2 * 60 * 1000;
+
+app.get('/api/admin/communications/summary', authenticateToken, requireStaff, (req: AuthRequest, res: Response) => {
+  const db = getRequestDatabase(req);
+  const eligibleRecipients = db.inscriptions.filter((inscription: any) =>
+    inscription.status === 'CONTINUA' && isValidEmail(inscription.guardian?.email)
+  ).length;
+  const activeCampaign = [...db.emailCampaigns].reverse().find((campaign) => campaign.status === 'RUNNING');
+  const mailSettings = getSmtpSettings();
+
+  res.setHeader('Cache-Control', 'no-store');
+  return res.json({
+    eligibleRecipients,
+    mailProvider: mailSettings?.provider || null,
+    activeCampaign: activeCampaign ? getCampaignSummary(activeCampaign) : null,
+  });
+});
+
+app.post('/api/admin/communications/test', authenticateToken, requireStaff, asyncHandler(async (req: AuthRequest, res: Response) => {
+  const db = getRequestDatabase(req);
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+  const type = req.body?.type;
+
+  if (!isValidEmail(email) || (type !== 'notice' && type !== 'receipt')) {
+    return res.status(400).json({ error: 'Ingrese un correo válido y seleccione el tipo de prueba.' });
+  }
+
+  const settings = getSmtpSettings();
+  if (!settings) {
+    return res.status(503).json({ error: 'El envío de correo no está configurado en el servidor.' });
+  }
+
+  const content = getCommunicationContent(type, true);
+  const attachments = type === 'receipt'
+    ? [{
+        filename: 'Comprobante_Transporte_2027_PRUEBA.pdf',
+        content: Buffer.from(generateInscriptionPDF(createTestInscription(), false)),
+        contentType: 'application/pdf',
+      }]
+    : [];
+
+  try {
+    await createMailTransporter(settings).sendMail({
+      from: settings.from,
+      to: email,
+      subject: content.subject,
+      text: content.text,
+      html: content.html,
+      attachments,
+    });
+  } catch (error) {
+    console.error('Falló el correo administrativo de prueba:', error instanceof Error ? error.message : 'Error desconocido');
+    return res.status(502).json({ error: 'No se pudo enviar el correo de prueba. Verifique la configuración de Gmail/SMTP.' });
+  }
+
+  logAudit(
+    db,
+    { name: req.user!.name, id: req.user!.id },
+    'ENVIO_CORREO_PRUEBA',
+    'USUARIO',
+    req.user!.id,
+    `Correo de prueba enviado (${type === 'receipt' ? 'con PDF ficticio' : 'aviso'}).`
+  );
+  await saveDatabase(db);
+  return res.json({ success: true, message: 'El correo de prueba fue enviado.' });
+}));
+
+app.post('/api/admin/communications/campaigns', authenticateToken, requireStaff, asyncHandler(async (req: AuthRequest, res: Response) => {
+  const db = getRequestDatabase(req);
+  const type = req.body?.type;
+  if (type !== 'notice' && type !== 'receipt') {
+    return res.status(400).json({ error: 'Seleccione una campaña de aviso o de comprobantes PDF.' });
+  }
+
+  if (!getSmtpSettings()) {
+    return res.status(503).json({ error: 'El envío de correo no está configurado en el servidor.' });
+  }
+
+  if (db.emailCampaigns.some((campaign) => campaign.status === 'RUNNING')) {
+    return res.status(409).json({ error: 'Ya hay una campaña en curso. Reanúdela antes de iniciar otra.' });
+  }
+
+  const recipientIds = db.inscriptions
+    .filter((inscription: any) =>
+      inscription.status === 'CONTINUA' && isValidEmail(inscription.guardian?.email)
+    )
+    .map((inscription: any) => inscription.id);
+
+  if (recipientIds.length === 0) {
+    return res.status(400).json({ error: 'No hay inscripciones de continuidad con un correo válido de acudiente.' });
+  }
+
+  const campaign: EmailCampaign = {
+    id: randomUUID(),
+    type,
+    createdAt: new Date().toISOString(),
+    createdBy: req.user!.id,
+    recipientIds,
+    nextIndex: 0,
+    sentCount: 0,
+    failedCount: 0,
+    failedInscriptionIds: [],
+    status: 'RUNNING',
+  };
+  db.emailCampaigns.push(campaign);
+  db.emailCampaigns = db.emailCampaigns.slice(-30);
+  logAudit(
+    db,
+    { name: req.user!.name, id: req.user!.id },
+    'INICIO_ENVIO_MASIVO_CORREOS',
+    'USUARIO',
+    campaign.id,
+    `Campaña ${type} iniciada para ${recipientIds.length} acudientes.`
+  );
+  await saveDatabase(db);
+
+  return res.status(201).json({ campaign: getCampaignSummary(campaign) });
+}));
+
+app.post('/api/admin/communications/campaigns/:id/process', authenticateToken, requireStaff, asyncHandler(async (req: AuthRequest, res: Response) => {
+  const db = getRequestDatabase(req);
+  const campaign = db.emailCampaigns.find((item) => item.id === req.params.id);
+  if (!campaign) {
+    return res.status(404).json({ error: 'No se encontró la campaña de correo.' });
+  }
+  if (campaign.status === 'COMPLETED') {
+    return res.json({ campaign: getCampaignSummary(campaign), completed: true });
+  }
+
+  const settings = getSmtpSettings();
+  if (!settings) {
+    return res.status(503).json({ error: 'El envío de correo no está configurado en el servidor.' });
+  }
+
+  const now = Date.now();
+  if (campaign.lockUntil && campaign.lockUntil > now) {
+    return res.status(409).json({ error: 'La campaña ya se está procesando. Espere y vuelva a consultar el avance.' });
+  }
+  if (campaign.processing) {
+    campaign.failedCount += 1;
+    campaign.failedInscriptionIds.push(campaign.processing.inscriptionId);
+    campaign.nextIndex = Math.max(campaign.nextIndex, campaign.processing.index + 1);
+    delete campaign.processing;
+  }
+
+  campaign.lockUntil = Date.now() + EMAIL_CAMPAIGN_LOCK_MS;
+  await saveDatabase(db);
+  const transporter = createMailTransporter(settings);
+
+  for (let count = 0; count < EMAIL_CAMPAIGN_BATCH_SIZE && campaign.nextIndex < campaign.recipientIds.length; count += 1) {
+    const index = campaign.nextIndex;
+    const inscriptionId = campaign.recipientIds[index];
+    const inscription = db.inscriptions.find((item: any) => item.id === inscriptionId);
+    if (!inscription || inscription.status !== 'CONTINUA' || !isValidEmail(inscription.guardian?.email)) {
+      campaign.failedCount += 1;
+      campaign.failedInscriptionIds.push(inscriptionId);
+      campaign.nextIndex += 1;
+      await saveDatabase(db);
+      continue;
+    }
+
+    campaign.processing = { index, inscriptionId };
+    campaign.lockUntil = Date.now() + EMAIL_CAMPAIGN_LOCK_MS;
+    await saveDatabase(db);
+
+    try {
+      const content = getCommunicationContent(campaign.type);
+      const attachments = campaign.type === 'receipt'
+        ? [{
+            filename: `Comprobante_Transporte_2027_${String(inscription.student?.documentNumber || inscription.id).replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`,
+            content: Buffer.from(generateInscriptionPDF(inscription, false)),
+            contentType: 'application/pdf',
+          }]
+        : [];
+      await transporter.sendMail({
+        from: settings.from,
+        to: inscription.guardian.email,
+        subject: content.subject,
+        text: content.text,
+        html: content.html,
+        attachments,
+      });
+      campaign.sentCount += 1;
+    } catch (error) {
+      campaign.failedCount += 1;
+      campaign.failedInscriptionIds.push(inscriptionId);
+      console.error('Falló un correo de la campaña:', {
+        campaignId: campaign.id,
+        inscriptionId,
+        error: error instanceof Error ? error.message : 'Error desconocido',
+      });
+    }
+
+    campaign.nextIndex = index + 1;
+    delete campaign.processing;
+    await saveDatabase(db);
+  }
+
+  if (campaign.nextIndex >= campaign.recipientIds.length) {
+    campaign.status = 'COMPLETED';
+    campaign.completedAt = new Date().toISOString();
+    delete campaign.lockUntil;
+    logAudit(
+      db,
+      { name: req.user!.name, id: req.user!.id },
+      'FIN_ENVIO_MASIVO_CORREOS',
+      'USUARIO',
+      campaign.id,
+      `Campaña ${campaign.type} finalizada: ${campaign.sentCount} enviados, ${campaign.failedCount} fallidos.`
+    );
+  } else {
+    delete campaign.lockUntil;
+  }
+
+  await saveDatabase(db);
+  return res.json({
+    campaign: getCampaignSummary(campaign),
+    completed: campaign.status === 'COMPLETED',
+  });
+}));
 
 app.use('/api', (_req: Request, res: Response) => {
   res.status(404).json({ error: 'Ruta API no encontrada.' });

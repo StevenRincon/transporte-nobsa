@@ -1,9 +1,9 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { Inscription } from '../types';
-import { getTransportDestinations } from '../data/transportRoutes';
+import type { Inscription } from '../types/index.js';
+import { getTransportDestinations } from '../data/transportRoutes.js';
 
-export function generateInscriptionPDF(inscription: Inscription) {
+export function generateInscriptionPDF(inscription: Inscription, download = true): ArrayBuffer {
   const doc = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',
@@ -202,7 +202,8 @@ export function generateInscriptionPDF(inscription: Inscription) {
 
   // Save the PDF
   const filename = `Comprobante_Transporte_2027_${student?.documentNumber || 'Nobsa'}.pdf`;
-  doc.save(filename);
+  if (download) doc.save(filename);
+  return doc.output('arraybuffer');
 }
 
 export function generateMasterReportPDF(inscriptions: Inscription[], filterDescription?: string) {

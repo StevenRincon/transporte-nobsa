@@ -1,0 +1,352 @@
+import React, { FormEvent, useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  FileText,
+  LoaderCircle,
+  Mail,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+} from 'lucide-react';
+
+type CampaignType = 'notice' | 'receipt';
+
+interface Campaign {
+  id: string;
+  type: CampaignType;
+  status: 'RUNNING' | 'COMPLETED';
+  total: number;
+  sentCount: number;
+  failedCount: number;
+  nextIndex: number;
+}
+
+interface CommunicationsSummary {
+  eligibleRecipients: number;
+  mailProvider: 'gmail' | 'smtp' | null;
+  activeCampaign: Campaign | null;
+}
+
+interface AdminCommunicationsProps {
+  token: string;
+}
+
+export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token }) => {
+  const [summary, setSummary] = useState<CommunicationsSummary | null>(null);
+  const [campaign, setCampaign] = useState<Campaign | null>(null);
+  const [testEmail, setTestEmail] = useState('');
+  const [testType, setTestType] = useState<CampaignType>('notice');
+  const [loading, setLoading] = useState(true);
+  const [sendingTest, setSendingTest] = useState(false);
+  const [startingCampaign, setStartingCampaign] = useState(false);
+  const [processingCampaign, setProcessingCampaign] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+
+  const fetchSummary = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const response = await fetch('/api/admin/communications/summary', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (response.status === 401 || response.status === 403) {
+        window.dispatchEvent(new Event('nobsa-auth-expired'));
+        throw new Error('La sesión administrativa expiró. Inicie sesión nuevamente.');
+      }
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'No fue posible consultar los destinatarios.');
+      setSummary(data);
+      if (data.activeCampaign) setCampaign(data.activeCampaign);
+    } catch (fetchError) {
+      setError(fetchError instanceof Error ? fetchError.message : 'Error al cargar las comunicaciones.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchSummary();
+  }, [token]);
+
+  const handleSendTest = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setSendingTest(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const response = await fetch('/api/admin/communications/test', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ email: testEmail.trim(), type: testType }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'No fue posible enviar el correo de prueba.');
+      setMessage(data.message);
+    } catch (sendError) {
+      setError(sendError instanceof Error ? sendError.message : 'Error al enviar el correo de prueba.');
+    } finally {
+      setSendingTest(false);
+    }
+  };
+
+  const processCampaign = async (campaignId: string) => {
+    setProcessingCampaign(true);
+    setError(null);
+    setMessage(null);
+    try {
+      let completed = false;
+      while (!completed) {
+        const response = await fetch(`/api/admin/communications/campaigns/${campaignId}/process`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'No fue posible continuar la campaña.');
+        setCampaign(data.campaign);
+        completed = data.completed;
+      }
+      setMessage('La campaña terminó. Revise el resumen de enviados y fallidos.');
+      await fetchSummary();
+      setCampaign((previous) => previous ? { ...previous, status: 'COMPLETED' } : previous);
+    } catch (processError) {
+      const processErrorMessage = processError instanceof Error ? processError.message : 'Error al procesar la campaña.';
+      await fetchSummary();
+      setError(processErrorMessage);
+    } finally {
+      setProcessingCampaign(false);
+    }
+  };
+
+  const handleStartCampaign = async (type: CampaignType) => {
+    if (!summary || summary.eligibleRecipients === 0 || campaign?.status === 'RUNNING') return;
+    const typeLabel = type === 'receipt' ? 'comprobantes PDF personalizados' : 'aviso informativo';
+    const confirmation = window.confirm(
+      `Se enviará un correo individual con ${typeLabel} a ${summary.eligibleRecipients} acudientes con inscripción activa. ¿Desea continuar?`,
+    );
+    if (!confirmation) return;
+
+    setStartingCampaign(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const response = await fetch('/api/admin/communications/campaigns', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ type }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'No fue posible iniciar la campaña.');
+      setCampaign(data.campaign);
+      await processCampaign(data.campaign.id);
+    } catch (startError) {
+      setError(startError instanceof Error ? startError.message : 'Error al iniciar el envío masivo.');
+    } finally {
+      setStartingCampaign(false);
+    }
+  };
+
+  const sending = startingCampaign || processingCampaign;
+  const progress = campaign?.total ? Math.round((campaign.nextIndex / campaign.total) * 100) : 0;
+
+  return (
+    <div className="space-y-6">
+      <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
+          <div>
+            <span className="text-xs font-bold uppercase tracking-wider text-blue-700">
+              Comunicaciones oficiales
+            </span>
+            <h2 className="mt-1 text-xl font-black tracking-tight text-slate-900">
+              Envío de correos a acudientes
+            </h2>
+            <p className="mt-2 max-w-3xl text-sm text-slate-600">
+              El sistema envía cada correo por separado. Los comprobantes PDF se adjuntan únicamente al correo del acudiente correspondiente.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={fetchSummary}
+            disabled={loading || sending}
+            className="inline-flex items-center justify-center gap-2 self-start rounded-xl border border-slate-200 px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Actualizar
+          </button>
+        </div>
+
+        <div className="mt-5 grid gap-3 sm:grid-cols-2">
+          <div className="rounded-xl border border-blue-100 bg-blue-50 p-4">
+            <p className="text-xs font-bold uppercase tracking-wide text-blue-800">Destinatarios elegibles</p>
+            <p className="mt-1 text-2xl font-black text-blue-950">
+              {loading ? '...' : summary?.eligibleRecipients ?? 0}
+            </p>
+            <p className="mt-1 text-xs text-blue-800">
+              Inscripciones de continuidad con correo válido del acudiente
+            </p>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+            <p className="text-xs font-bold uppercase tracking-wide text-slate-600">Servicio de correo</p>
+            <p className="mt-1 text-lg font-black text-slate-900">
+              {loading ? 'Consultando...' : summary?.mailProvider === 'gmail' ? 'Gmail' : summary?.mailProvider === 'smtp' ? 'SMTP' : 'No configurado'}
+            </p>
+            <p className="mt-1 text-xs text-slate-600">
+              Las campañas se procesan en lotes para informar el avance y reducir errores.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {error && (
+        <p role="alert" className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 p-4 text-sm font-semibold text-red-800">
+          <AlertCircle className="mt-0.5 h-4 w-4 flex-shrink-0" />
+          {error}
+        </p>
+      )}
+      {message && (
+        <p role="status" className="flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm font-semibold text-emerald-800">
+          <CheckCircle2 className="mt-0.5 h-4 w-4 flex-shrink-0" />
+          {message}
+        </p>
+      )}
+
+      <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+        <div className="flex items-center gap-3">
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-50 text-violet-700">
+            <Mail className="h-5 w-5" />
+          </div>
+          <div>
+            <h3 className="font-bold text-slate-900">Correo de prueba</h3>
+            <p className="text-xs text-slate-600">Envíe a una sola dirección antes de iniciar una campaña.</p>
+          </div>
+        </div>
+        <form onSubmit={handleSendTest} className="mt-5 grid gap-3 md:grid-cols-[1fr_220px_auto]">
+          <input
+            type="email"
+            required
+            value={testEmail}
+            onChange={(event) => setTestEmail(event.target.value)}
+            placeholder="correo de prueba"
+            className="min-w-0 rounded-xl border border-slate-300 px-4 py-2.5 text-sm outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100"
+          />
+          <select
+            value={testType}
+            onChange={(event) => setTestType(event.target.value as CampaignType)}
+            className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm outline-none focus:border-blue-600"
+          >
+            <option value="notice">Probar aviso informativo</option>
+            <option value="receipt">Probar correo con PDF ficticio</option>
+          </select>
+          <button
+            type="submit"
+            disabled={sendingTest || sending || !summary?.mailProvider}
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-violet-700 px-5 py-2.5 text-sm font-bold text-white hover:bg-violet-800 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {sendingTest ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+            {sendingTest ? 'Enviando...' : 'Enviar prueba'}
+          </button>
+        </form>
+        <p className="mt-2 text-xs text-slate-500">
+          La prueba de comprobante adjunta un PDF ficticio; no contiene datos de un estudiante real.
+        </p>
+      </section>
+
+      <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+        <div className="flex items-center gap-3">
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-50 text-blue-700">
+            <FileText className="h-5 w-5" />
+          </div>
+          <div>
+            <h3 className="font-bold text-slate-900">Envíos masivos</h3>
+            <p className="text-xs text-slate-600">
+              Se incluirán únicamente inscripciones de continuidad con correo de acudiente válido.
+            </p>
+          </div>
+        </div>
+
+        <div className="mt-5 grid gap-4 lg:grid-cols-2">
+          <article className="rounded-xl border border-slate-200 p-4">
+            <h4 className="font-bold text-slate-900">Aviso de descarga y modificaciones</h4>
+            <p className="mt-2 text-sm leading-relaxed text-slate-600">
+              Informa el enlace de búsqueda, que se requiere el documento del estudiante para descargar y que las modificaciones se autorizan con un código enviado al correo registrado.
+            </p>
+            <button
+              type="button"
+              onClick={() => handleStartCampaign('notice')}
+              disabled={loading || sending || !summary?.mailProvider || !summary.eligibleRecipients || campaign?.status === 'RUNNING'}
+              className="mt-4 inline-flex items-center justify-center gap-2 rounded-xl bg-blue-800 px-4 py-2.5 text-sm font-bold text-white hover:bg-blue-900 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {startingCampaign && campaign?.type === 'notice' ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+              Enviar aviso masivo
+            </button>
+          </article>
+
+          <article className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-4">
+            <h4 className="font-bold text-slate-900">Comprobantes individuales en PDF</h4>
+            <p className="mt-2 text-sm leading-relaxed text-slate-600">
+              Envía a cada acudiente el PDF correspondiente a su inscripción e incluye el recordatorio de llevarlo firmado. Si ya lo descargó y entregó, se le pide hacer caso omiso.
+            </p>
+            <button
+              type="button"
+              onClick={() => handleStartCampaign('receipt')}
+              disabled={loading || sending || !summary?.mailProvider || !summary.eligibleRecipients || campaign?.status === 'RUNNING'}
+              className="mt-4 inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 py-2.5 text-sm font-bold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {startingCampaign && campaign?.type === 'receipt' ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+              Enviar comprobantes PDF
+            </button>
+          </article>
+        </div>
+
+        {campaign && (
+          <div className="mt-5 rounded-xl border border-slate-200 bg-slate-50 p-4">
+            <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+              <div>
+                <p className="font-bold text-slate-900">
+                  {campaign.type === 'receipt' ? 'Campaña de comprobantes PDF' : 'Campaña de aviso'}
+                  {' · '}
+                  {campaign.status === 'COMPLETED' ? 'Finalizada' : 'En curso'}
+                </p>
+                <p className="mt-1 text-xs text-slate-600">
+                  Procesados {campaign.nextIndex} de {campaign.total} · Enviados {campaign.sentCount} · Fallidos {campaign.failedCount}
+                </p>
+              </div>
+              {campaign.status === 'RUNNING' && (
+                <button
+                  type="button"
+                  onClick={() => processCampaign(campaign.id)}
+                  disabled={sending}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl border border-blue-300 bg-white px-4 py-2 text-xs font-bold text-blue-800 hover:bg-blue-50 disabled:opacity-60"
+                >
+                  {processingCampaign ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                  {processingCampaign ? 'Procesando...' : 'Continuar campaña'}
+                </button>
+              )}
+            </div>
+            <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-200">
+              <div className="h-full rounded-full bg-blue-700 transition-all" style={{ width: `${progress}%` }} />
+            </div>
+          </div>
+        )}
+
+        {!loading && summary?.eligibleRecipients === 0 && (
+          <p className="mt-4 text-sm text-amber-800">
+            No hay inscripciones elegibles para enviar correos.
+          </p>
+        )}
+      </section>
+
+      <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs leading-relaxed text-amber-900">
+        <ShieldCheck className="mt-0.5 h-4 w-4 flex-shrink-0" />
+        El envío es individual y requiere confirmación. Verifique primero el correo de prueba; los PDF contienen información personal y se adjuntan solo al destinatario de cada registro.
+      </div>
+    </div>
+  );
+};

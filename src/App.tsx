@@ -28,6 +28,7 @@ import { AdminInscriptions } from "./components/AdminInscriptions";
 import { AdminBusStops } from "./components/AdminBusStops";
 import { AdminInstitutions } from "./components/AdminInstitutions";
 import { AdminAuditLogs } from "./components/AdminAuditLogs";
+import { AdminCommunications } from "./components/AdminCommunications";
 import { NobsaLogo } from "./components/NobsaLogo";
 import { PrivacyModal } from "./components/PrivacyModal";
 
@@ -62,7 +63,7 @@ export default function App() {
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [adminUser, setAdminUser] = useState<any | null>(null);
   const [adminTab, setAdminTab] = useState<
-    "dashboard" | "inscriptions" | "bus-stops" | "institutions" | "audit"
+    "dashboard" | "inscriptions" | "bus-stops" | "institutions" | "audit" | "communications"
   >("dashboard");
   const [inscriptionsFilter, setInscriptionsFilter] = useState<
     { institution?: string; status?: string } | undefined
@@ -526,6 +527,10 @@ export default function App() {
                 )}
 
                 {adminTab === "audit" && <AdminAuditLogs token={adminToken} />}
+
+                {adminTab === "communications" && (
+                  <AdminCommunications token={adminToken} />
+                )}
               </div>
             )}
           </div>

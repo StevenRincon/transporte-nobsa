@@ -1,13 +1,13 @@
 import React from 'react';
-import { Shield, Lock, LogOut, LayoutDashboard, FileSpreadsheet, MapPin, School, History, User } from 'lucide-react';
+import { Shield, Lock, LogOut, LayoutDashboard, FileSpreadsheet, MapPin, School, History, User, Mail } from 'lucide-react';
 import { NobsaLogo } from './NobsaLogo';
 
 interface NavbarProps {
   currentView: 'citizen' | 'admin';
-  adminTab: 'dashboard' | 'inscriptions' | 'bus-stops' | 'institutions' | 'audit';
+  adminTab: 'dashboard' | 'inscriptions' | 'bus-stops' | 'institutions' | 'audit' | 'communications';
   adminUser: any | null;
   onSelectView: (view: 'citizen' | 'admin') => void;
-  onSelectAdminTab: (tab: 'dashboard' | 'inscriptions' | 'bus-stops' | 'institutions' | 'audit') => void;
+  onSelectAdminTab: (tab: 'dashboard' | 'inscriptions' | 'bus-stops' | 'institutions' | 'audit' | 'communications') => void;
   onLogout: () => void;
 }
 
@@ -144,6 +144,18 @@ export const Navbar: React.FC<NavbarProps> = ({
             >
               <History className="w-3.5 h-3.5" />
               Auditoría
+            </button>
+
+            <button
+              onClick={() => onSelectAdminTab('communications')}
+              className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap ${
+                adminTab === 'communications'
+                  ? 'bg-blue-700 text-white shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+              }`}
+            >
+              <Mail className="w-3.5 h-3.5" />
+              Correos a acudientes
             </button>
           </nav>
         )}
