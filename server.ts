@@ -1521,8 +1521,24 @@ function isValidEmail(value: unknown): value is string {
 
 function getCommunicationContent(type: 'notice' | 'receipt', test = false) {
   const searchUrl = `${(process.env.PUBLIC_APP_URL || 'https://transporte-nobsa.vercel.app').trim().replace(/\/+$/, '')}/#buscar-comprobante`;
+  const emailLayout = (content: string) => `<!doctype html><html lang="es"><body style="margin:0;padding:24px 12px;background-color:#f1f5f9;font-family:Arial,Helvetica,sans-serif;color:#1e293b">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0"><tr><td align="center">
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:620px;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden">
+        <tr><td style="padding:24px 28px;background-color:#1d4ed8;border-bottom:5px solid #facc15">
+          <p style="margin:0;color:#dbeafe;font-size:12px;font-weight:bold;letter-spacing:1px;text-transform:uppercase">Alcaldía Municipal de Nobsa</p>
+          <h1 style="margin:8px 0 0;color:#ffffff;font-size:22px;line-height:1.3">Transporte Escolar 2027</h1>
+        </td></tr>
+        <tr><td style="padding:28px">${content}</td></tr>
+        <tr><td style="padding:18px 28px;background-color:#f8fafc;border-top:1px solid #e2e8f0;color:#64748b;font-size:12px;line-height:1.5">
+          Mensaje informativo de la Alcaldía Municipal de Nobsa.
+        </td></tr>
+      </table>
+    </td></tr></table>
+  </body></html>`;
   if (type === 'notice') {
-    const testNotice = test ? '<p><strong>Correo de prueba:</strong> este mensaje no es una notificación oficial.</p>' : '';
+    const testNotice = test
+      ? '<div style="margin-bottom:20px;padding:12px 14px;background-color:#fff7cc;border:1px solid #facc15;border-radius:8px;color:#713f12;font-size:14px"><strong>Correo de prueba:</strong> este mensaje no es una notificación oficial.</div>'
+      : '';
     return {
       subject: test ? 'Prueba de correo - Transporte Escolar Nobsa 2027' : 'Información sobre su inscripción de Transporte Escolar 2027',
       text: [
@@ -1532,12 +1548,30 @@ function getCommunicationContent(type: 'notice' | 'receipt', test = false) {
         'También puede solicitar modificaciones a la información de la inscripción. Para autorizar el cambio, se enviará un código de verificación al correo electrónico registrado del acudiente; deberá ingresar ese código antes de editar.',
         'Atentamente, Alcaldía Municipal de Nobsa.',
       ].join('\n\n'),
-      html: `<p>${test ? '<strong>Correo de prueba: este mensaje no es una notificación oficial.</strong>' : 'Buen día, acudiente.'}</p><p>Ya está disponible la opción para descargar el comprobante de inscripción del Programa de Transporte Escolar 2027.</p><p>Ingrese a <a href="${searchUrl}">Buscar y descargar comprobante</a> y escriba el número de documento del estudiante para realizar la búsqueda y descarga.</p><p>También puede solicitar modificaciones a la información de la inscripción. Para autorizar el cambio, se enviará un código de verificación al correo electrónico registrado del acudiente; deberá ingresar ese código antes de editar.</p><p>Atentamente,<br>Alcaldía Municipal de Nobsa</p>`,
+      html: emailLayout(`${testNotice}
+        <p style="margin:0 0 18px;font-size:16px">Buen día, acudiente.</p>
+        <p style="margin:0 0 20px;font-size:15px;line-height:1.6">Ya está disponible la opción para descargar el comprobante de inscripción del Programa de Transporte Escolar 2027.</p>
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:14px;background-color:#eff6ff;border:1px solid #bfdbfe;border-radius:10px">
+          <tr><td style="padding:18px">
+            <h2 style="margin:0 0 8px;color:#1e40af;font-size:16px">Descargue su comprobante</h2>
+            <p style="margin:0 0 16px;color:#334155;font-size:14px;line-height:1.6">Ingrese el número de documento del estudiante para buscar y descargar el archivo.</p>
+            <table role="presentation" cellspacing="0" cellpadding="0" border="0"><tr><td align="center" style="border-radius:7px;background-color:#2563eb">
+              <a href="${searchUrl}" style="display:inline-block;padding:12px 18px;color:#ffffff;font-size:14px;font-weight:bold;text-decoration:none">Buscar y descargar comprobante</a>
+            </td></tr></table>
+          </td></tr>
+        </table>
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#f0fdfa;border:1px solid #99f6e4;border-radius:10px">
+          <tr><td style="padding:18px">
+            <h2 style="margin:0 0 8px;color:#0f766e;font-size:16px">¿Necesita modificar la inscripción?</h2>
+            <p style="margin:0;color:#334155;font-size:14px;line-height:1.6">También puede solicitar modificaciones a la información de la inscripción. Para autorizar el cambio, se enviará un código de verificación al correo electrónico registrado del acudiente; deberá ingresar ese código antes de editar.</p>
+          </td></tr>
+        </table>
+        <p style="margin:22px 0 0;color:#475569;font-size:14px;line-height:1.5">Atentamente,<br><strong>Alcaldía Municipal de Nobsa</strong></p>`),
     };
   }
 
   const testNotice = test
-    ? '<p><strong>Correo de prueba:</strong> el PDF adjunto es ficticio y no corresponde a una inscripción real.</p>'
+    ? '<div style="margin-bottom:18px;padding:12px 14px;background-color:#fff7cc;border:1px solid #facc15;border-radius:8px;color:#713f12;font-size:14px"><strong>Correo de prueba:</strong> el PDF adjunto es ficticio y no corresponde a una inscripción real.</div>'
     : '';
   return {
     subject: test ? 'Prueba de comprobante PDF - Transporte Escolar Nobsa 2027' : 'Comprobante de inscripción - Transporte Escolar Nobsa 2027',
@@ -1548,7 +1582,24 @@ function getCommunicationContent(type: 'notice' | 'receipt', test = false) {
       `Puede consultar nuevamente el comprobante en ${searchUrl} con el número de documento del estudiante.`,
       'Atentamente, Alcaldía Municipal de Nobsa.',
     ].join('\n\n'),
-    html: `<p>${test ? 'Correo de prueba: se adjunta un comprobante ficticio.' : 'Buen día, acudiente. Adjuntamos el comprobante de inscripción del estudiante.'}</p>${testNotice}<p>Recuerde llevar este documento impreso y firmado a la oficina de la Secretaría de la Mujer y Programas Sociales de la Alcaldía Municipal de Nobsa, frente al cementerio.</p><p><strong>Si ya realizó la descarga y llevó el documento, haga caso omiso de este mensaje.</strong></p><p>Puede consultar nuevamente el comprobante en <a href="${searchUrl}">este enlace</a> con el número de documento del estudiante.</p><p>Atentamente,<br>Alcaldía Municipal de Nobsa</p>`,
+    html: emailLayout(`<p style="margin:0 0 18px;font-size:16px">${test ? 'Adjuntamos el comprobante ficticio de prueba.' : 'Buen día, acudiente. Adjuntamos el comprobante de inscripción del estudiante.'}</p>
+      ${testNotice}
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:18px;background-color:#eff6ff;border:1px solid #bfdbfe;border-radius:10px">
+        <tr><td style="padding:18px">
+          <h2 style="margin:0 0 8px;color:#1e40af;font-size:16px">Recuerde entregar el comprobante</h2>
+          <p style="margin:0;color:#334155;font-size:14px;line-height:1.6">Lleve este documento impreso y firmado a la oficina de la Secretaría de la Mujer y Programas Sociales de la Alcaldía Municipal de Nobsa, frente al cementerio.</p>
+        </td></tr>
+      </table>
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:20px;background-color:#fef3c7;border:2px solid #facc15;border-radius:10px">
+        <tr><td style="padding:16px 18px">
+          <p style="margin:0;color:#713f12;font-size:15px;line-height:1.6"><strong>ℹ️ Si ya realizó la descarga y llevó el documento, haga caso omiso de este mensaje.</strong></p>
+        </td></tr>
+      </table>
+      <p style="margin:0 0 16px;color:#475569;font-size:14px;line-height:1.6">Puede consultar nuevamente el comprobante con el número de documento del estudiante:</p>
+      <table role="presentation" cellspacing="0" cellpadding="0" border="0"><tr><td align="center" style="border-radius:7px;background-color:#2563eb">
+        <a href="${searchUrl}" style="display:inline-block;padding:12px 18px;color:#ffffff;font-size:14px;font-weight:bold;text-decoration:none">Consultar comprobante</a>
+      </td></tr></table>
+      <p style="margin:22px 0 0;color:#475569;font-size:14px;line-height:1.5">Atentamente,<br><strong>Alcaldía Municipal de Nobsa</strong></p>`),
   };
 }
 
