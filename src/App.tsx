@@ -346,7 +346,12 @@ export default function App() {
                   </div>
                 </div>
 
-                <DocumentSearch />
+                <DocumentSearch
+                  busStops={busStops}
+                  institutions={institutions}
+                  grades={grades}
+                  authorizationText={authorizationText}
+                />
 
                 {/* Informative Highlights */}
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

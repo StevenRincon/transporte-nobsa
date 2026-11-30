@@ -35,6 +35,9 @@ interface StudentFormProps {
   authorizationText: string;
   onCancel: () => void;
   onSuccess: (inscription: Inscription) => void;
+  initialInscription?: Inscription;
+  editToken?: string;
+  onEditSuccess?: (inscription: Inscription) => void;
 }
 
 export const StudentForm: React.FC<StudentFormProps> = ({
@@ -44,6 +47,9 @@ export const StudentForm: React.FC<StudentFormProps> = ({
   authorizationText,
   onCancel,
   onSuccess,
+  initialInscription,
+  editToken,
+  onEditSuccess,
 }) => {
   const [currentStep, setCurrentStep] = useState<number>(1);
   const [showPrivacyModal, setShowPrivacyModal] = useState<boolean>(false);
@@ -51,33 +57,33 @@ export const StudentForm: React.FC<StudentFormProps> = ({
   const [serverError, setServerError] = useState<string | null>(null);
 
   // Form State
-  const [authAccepted, setAuthAccepted] = useState<boolean>(false);
+  const [authAccepted, setAuthAccepted] = useState<boolean>(initialInscription?.authorization?.accepted ?? false);
 
   // Student State
-  const [studentFullName, setStudentFullName] = useState<string>('');
-  const [studentDocType, setStudentDocType] = useState<DocumentType>('Tarjeta de identidad');
-  const [studentDocTypeOther, setStudentDocTypeOther] = useState<string>('');
-  const [studentDocNum, setStudentDocNum] = useState<string>('');
-  const [studentInstitution, setStudentInstitution] = useState<string>('');
-  const [studentGrade, setStudentGrade] = useState<string>('');
-  const [studentVereda, setStudentVereda] = useState<string>('');
+  const [studentFullName, setStudentFullName] = useState<string>(initialInscription?.student?.fullName ?? '');
+  const [studentDocType, setStudentDocType] = useState<DocumentType>(initialInscription?.student?.documentType ?? 'Tarjeta de identidad');
+  const [studentDocTypeOther, setStudentDocTypeOther] = useState<string>(initialInscription?.student?.documentTypeOther ?? '');
+  const [studentDocNum, setStudentDocNum] = useState<string>(initialInscription?.student?.documentNumber ?? '');
+  const [studentInstitution, setStudentInstitution] = useState<string>(initialInscription?.student?.institution ?? '');
+  const [studentGrade, setStudentGrade] = useState<string>(initialInscription?.student?.grade ?? '');
+  const [studentVereda, setStudentVereda] = useState<string>(initialInscription?.student?.vereda ?? '');
   const [selectedDestination, setSelectedDestination] = useState<string>('');
-  const [studentHasSisben, setStudentHasSisben] = useState<boolean>(false);
-  const [studentSisbenLevel, setStudentSisbenLevel] = useState<string>('');
-  const [studentSisbenMun, setStudentSisbenMun] = useState<string>('Nobsa');
-  const [busStopId, setBusStopId] = useState<string>('');
+  const [studentHasSisben, setStudentHasSisben] = useState<boolean>(initialInscription?.student?.hasSisben ?? false);
+  const [studentSisbenLevel, setStudentSisbenLevel] = useState<string>(initialInscription?.student?.sisbenLevel ?? '');
+  const [studentSisbenMun, setStudentSisbenMun] = useState<string>(initialInscription?.student?.sisbenMunicipality ?? 'Nobsa');
+  const [busStopId, setBusStopId] = useState<string>(initialInscription?.student?.busStopId ?? '');
 
   // Guardian State
-  const [guardianFullName, setGuardianFullName] = useState<string>('');
-  const [guardianDocType, setGuardianDocType] = useState<DocumentType>('Cédula de ciudadanía');
-  const [guardianDocTypeOther, setGuardianDocTypeOther] = useState<string>('');
-  const [guardianDocNum, setGuardianDocNum] = useState<string>('');
-  const [guardianHasSisben, setGuardianHasSisben] = useState<boolean>(false);
-  const [guardianSisbenLevel, setGuardianSisbenLevel] = useState<string>('');
-  const [guardianSisbenMun, setGuardianSisbenMun] = useState<string>('Nobsa');
-  const [guardianEmail, setGuardianEmail] = useState<string>('');
-  const [guardianPhone, setGuardianPhone] = useState<string>('');
-  const [notes, setNotes] = useState<string>('');
+  const [guardianFullName, setGuardianFullName] = useState<string>(initialInscription?.guardian?.fullName ?? '');
+  const [guardianDocType, setGuardianDocType] = useState<DocumentType>(initialInscription?.guardian?.documentType ?? 'Cédula de ciudadanía');
+  const [guardianDocTypeOther, setGuardianDocTypeOther] = useState<string>(initialInscription?.guardian?.documentTypeOther ?? '');
+  const [guardianDocNum, setGuardianDocNum] = useState<string>(initialInscription?.guardian?.documentNumber ?? '');
+  const [guardianHasSisben, setGuardianHasSisben] = useState<boolean>(initialInscription?.guardian?.hasSisben ?? false);
+  const [guardianSisbenLevel, setGuardianSisbenLevel] = useState<string>(initialInscription?.guardian?.sisbenLevel ?? '');
+  const [guardianSisbenMun, setGuardianSisbenMun] = useState<string>(initialInscription?.guardian?.sisbenMunicipality ?? 'Nobsa');
+  const [guardianEmail, setGuardianEmail] = useState<string>(initialInscription?.guardian?.email ?? '');
+  const [guardianPhone, setGuardianPhone] = useState<string>(initialInscription?.guardian?.phone ?? '');
+  const [notes, setNotes] = useState<string>(initialInscription?.notes ?? '');
 
   const veredas = getTransportVeredas();
   const routeStopNames = studentVereda ? getTransportStopNames(studentVereda) : [];
@@ -237,6 +243,11 @@ export const StudentForm: React.FC<StudentFormProps> = ({
   };
 
   const handleSubmit = async () => {
+    if (initialInscription && !editToken) {
+      setServerError('La autorización de edición venció. Verifique nuevamente su correo.');
+      return;
+    }
+
     if (!validateStep1() || !validateStep2() || !validateStep3()) {
       setServerError('Existen campos obligatorios incompletos o con errores. Por favor revise el formulario.');
       return;
@@ -281,18 +292,32 @@ export const StudentForm: React.FC<StudentFormProps> = ({
     };
 
     try {
-      const res = await fetch('/api/inscriptions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
+      const isEditing = !!initialInscription;
+      const res = await fetch(
+        isEditing ? '/api/public/inscriptions/edit' : '/api/inscriptions',
+        {
+          method: isEditing ? 'PUT' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(isEditing
+            ? {
+                ...payload,
+                documentNumber: initialInscription.student?.documentNumber,
+                editToken,
+              }
+            : payload),
+        },
+      );
 
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || 'Ocurrió un error al enviar la inscripción.');
       }
 
-      onSuccess(data.inscription);
+      if (isEditing) {
+        onEditSuccess?.(data.inscription);
+      } else {
+        onSuccess(data.inscription);
+      }
     } catch (err: any) {
       setServerError(err.message || 'Error de comunicación con el servidor institucional.');
     } finally {
@@ -319,7 +344,7 @@ export const StudentForm: React.FC<StudentFormProps> = ({
                 Vigencia Contractual 2027
               </span>
               <h2 className="text-xl sm:text-2xl font-black font-['Plus_Jakarta_Sans'] tracking-tight">
-                Formulario de Continuidad de Transporte Escolar
+                {initialInscription ? 'Edición de Inscripción de Transporte Escolar' : 'Formulario de Continuidad de Transporte Escolar'}
               </h2>
               <p className="text-xs sm:text-sm text-blue-100/90 mt-1 max-w-xl">
                 Alcaldía Municipal de Nobsa
@@ -331,7 +356,7 @@ export const StudentForm: React.FC<StudentFormProps> = ({
               onClick={onCancel}
               className="text-xs text-blue-200 hover:text-white underline underline-offset-4 transition-colors"
             >
-              Cambiar selección inicial
+              {initialInscription ? 'Cancelar edición' : 'Cambiar selección inicial'}
             </button>
           </div>
 
@@ -383,7 +408,9 @@ export const StudentForm: React.FC<StudentFormProps> = ({
           <div className="m-6 p-4 rounded-2xl bg-red-50 border border-red-200 text-red-800 text-xs flex items-start gap-3 animate-in fade-in">
             <AlertCircle className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />
             <div>
-              <p className="font-bold text-sm mb-0.5">Atención: No se pudo completar el registro</p>
+              <p className="font-bold text-sm mb-0.5">
+                {initialInscription ? 'Atención: No se pudieron guardar los cambios' : 'Atención: No se pudo completar el registro'}
+              </p>
               <p>{serverError}</p>
             </div>
           </div>
@@ -1207,9 +1234,13 @@ export const StudentForm: React.FC<StudentFormProps> = ({
               <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs text-amber-950 flex items-start gap-3">
                 <CheckCircle2 className="w-5 h-5 text-amber-700 flex-shrink-0 mt-0.5" />
                 <div>
-                  <p className="font-bold mb-1">Confirmación previa a radicación oficial</p>
+                  <p className="font-bold mb-1">
+                    {initialInscription ? 'Confirmación previa a la actualización' : 'Confirmación previa a radicación oficial'}
+                  </p>
                   <p>
-                    Al hacer clic en "Enviar Inscripción Oficial 2027", el sistema generará su radicado único y comprobante oficial en formato PDF. Asegúrese de que el paradero seleccionado sea el correcto para la planeación logística de las rutas escolares de Nobsa.
+                    {initialInscription
+                      ? 'Al confirmar, se actualizarán los datos de esta inscripción. Revise cuidadosamente la información antes de guardar.'
+                      : 'Al hacer clic en "Enviar Inscripción Oficial 2027", el sistema generará su radicado único y comprobante oficial en formato PDF. Asegúrese de que el paradero seleccionado sea el correcto para la planeación logística de las rutas escolares de Nobsa.'}
                   </p>
                 </div>
               </div>
@@ -1257,12 +1288,12 @@ export const StudentForm: React.FC<StudentFormProps> = ({
                 {submitting ? (
                   <>
                     <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                    Registrando en sistema...
+                    {initialInscription ? 'Guardando cambios...' : 'Registrando en sistema...'}
                   </>
                 ) : (
                   <>
                     <Send className="w-4 h-4" />
-                    Enviar Inscripción Oficial 2027
+                    {initialInscription ? 'Guardar cambios' : 'Enviar Inscripción Oficial 2027'}
                   </>
                 )}
               </button>

@@ -2,8 +2,16 @@ import express, { Request, Response, NextFunction } from 'express';
 import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
+import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'crypto';
 import jwt from 'jsonwebtoken';
 import { MongoClient, type Collection } from 'mongodb';
+import nodemailer from 'nodemailer';
+import {
+  getTransportDestinations,
+  getTransportStopNames,
+  gradeCodeFromLabel,
+  normalizeTransportName,
+} from './src/data/transportRoutes';
 
 import 'dotenv/config';
 
@@ -12,6 +20,10 @@ const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const JWT_SECRET = process.env.AUTH_SECRET || process.env.JWT_SECRET;
 const MONGODB_URI = process.env.MONGODB_URI;
 const MONGODB_DB = process.env.MONGODB_DB || 'feria_robotica_nobsa';
+const EDIT_CODE_LIFETIME_MS = 10 * 60 * 1000;
+const EDIT_CODE_RESEND_DELAY_MS = 10 * 60 * 1000;
+const EDIT_TOKEN_LIFETIME_MS = 15 * 60 * 1000;
+const MAX_EDIT_CODE_ATTEMPTS = 5;
 
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
@@ -570,8 +582,331 @@ app.post('/api/public/inscriptions/search', (req: Request, res: Response) => {
     return res.status(404).json({ error: 'No encontramos un comprobante de inscripción con ese documento.' });
   }
 
-  return res.json({ inscription });
+  const publicInscription = { ...inscription };
+  delete publicInscription.editVerification;
+  delete publicInscription.editCodeSentAt;
+  delete publicInscription.editTokenHash;
+  delete publicInscription.editTokenExpiresAt;
+  return res.json({ inscription: publicInscription });
 });
+
+function findContinuingInscription(db: DbSchema, documentNumber: string) {
+  const normalizedDocument = documentNumber.trim().toLocaleLowerCase('es-CO');
+  return db.inscriptions.find((record: any) =>
+    record.status === 'CONTINUA' &&
+    typeof record.student?.documentNumber === 'string' &&
+    record.student.documentNumber.trim().toLocaleLowerCase('es-CO') === normalizedDocument
+  );
+}
+
+function hashEditCredential(recordId: string, credential: string) {
+  return createHmac('sha256', getJwtSecret())
+    .update(`${recordId}:${credential}`)
+    .digest('hex');
+}
+
+function matchesEditCredential(recordId: string, credential: string, expectedHash: string) {
+  if (!/^[0-9a-f]{64}$/i.test(expectedHash)) return false;
+  const actual = Buffer.from(hashEditCredential(recordId, credential), 'hex');
+  const expected = Buffer.from(expectedHash, 'hex');
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function getSmtpSettings() {
+  const gmailUser = process.env.GMAIL_USER?.trim();
+  const gmailAppPassword = process.env.GMAIL_APP_PASSWORD?.replace(/\s/g, '');
+  if (gmailUser && gmailAppPassword) {
+    return {
+      provider: 'gmail' as const,
+      auth: { user: gmailUser, pass: gmailAppPassword },
+      from: process.env.RESEND_FROM_EMAIL?.trim() || gmailUser,
+    };
+  }
+
+  const host = process.env.SMTP_HOST?.trim();
+  const port = Number(process.env.SMTP_PORT || 587);
+  const user = process.env.SMTP_USER?.trim();
+  const password = process.env.SMTP_PASSWORD;
+  const from = process.env.SMTP_FROM?.trim() || user;
+
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || !user || !password || !from) {
+    return undefined;
+  }
+
+  return {
+    provider: 'smtp' as const,
+    host,
+    port,
+    secure: process.env.SMTP_SECURE === 'true' || port === 465,
+    auth: { user, pass: password },
+    from,
+  };
+}
+
+app.post('/api/public/inscriptions/edit/request-code', asyncHandler(async (req, res) => {
+  const db = getRequestDatabase(req);
+  res.setHeader('Cache-Control', 'no-store');
+  const documentNumber = typeof req.body?.documentNumber === 'string'
+    ? req.body.documentNumber.trim()
+    : '';
+
+  if (!documentNumber || documentNumber.length > 50) {
+    return res.status(400).json({ error: 'Ingrese un número de documento válido.' });
+  }
+
+  const record = findContinuingInscription(db, documentNumber);
+  if (!record || !record.guardian?.email) {
+    return res.status(202).json({
+      message: 'Si el registro tiene un correo de acudiente válido, recibirá allí un código de verificación.',
+    });
+  }
+
+  const smtp = getSmtpSettings();
+  if (!smtp) {
+    return res.status(503).json({
+      error: 'El envío de códigos no está configurado. La Alcaldía debe configurar SMTP para habilitar la edición.',
+    });
+  }
+
+  const now = Date.now();
+  const previousSentAt = Number(record.editCodeSentAt);
+  if (Number.isFinite(previousSentAt) && now - previousSentAt < EDIT_CODE_RESEND_DELAY_MS) {
+    return res.status(429).json({ error: 'Espere diez minutos antes de solicitar otro código.' });
+  }
+
+  const code = String(randomInt(100000, 1000000));
+  record.editVerification = {
+    codeHash: hashEditCredential(record.id, code),
+    expiresAt: now + EDIT_CODE_LIFETIME_MS,
+    sentAt: now,
+    attempts: 0,
+  };
+  record.editCodeSentAt = now;
+  delete record.editTokenHash;
+  delete record.editTokenExpiresAt;
+  await saveDatabase(db);
+
+  try {
+    const transporter = smtp.provider === 'gmail'
+      ? nodemailer.createTransport({ service: 'gmail', auth: smtp.auth })
+      : nodemailer.createTransport({
+          host: smtp.host,
+          port: smtp.port,
+          secure: smtp.secure,
+          auth: smtp.auth,
+        });
+    await transporter.sendMail({
+      from: smtp.from,
+      to: record.guardian.email,
+      subject: 'Código para editar la inscripción de transporte escolar 2027',
+      text: `Su código de verificación es ${code}. Vence en 10 minutos. Si no solicitó este cambio, ignore este mensaje.`,
+      html: `<p>Su código para editar la inscripción de transporte escolar 2027 es:</p><p style="font-size:28px;font-weight:bold;letter-spacing:6px">${code}</p><p>El código vence en 10 minutos. Si no solicitó este cambio, ignore este mensaje.</p>`,
+    });
+  } catch (error) {
+    delete record.editVerification;
+    await saveDatabase(db);
+    console.error('No se pudo enviar el código de edición por SMTP:', error);
+    return res.status(502).json({ error: 'No fue posible enviar el código al correo registrado. Intente más tarde.' });
+  }
+
+  return res.status(202).json({
+    message: 'Si el registro tiene un correo de acudiente válido, recibirá allí un código de verificación.',
+  });
+}));
+
+app.post('/api/public/inscriptions/edit/verify-code', asyncHandler(async (req, res) => {
+  const db = getRequestDatabase(req);
+  res.setHeader('Cache-Control', 'no-store');
+  const documentNumber = typeof req.body?.documentNumber === 'string'
+    ? req.body.documentNumber.trim()
+    : '';
+  const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+
+  if (!documentNumber || documentNumber.length > 50 || !/^\d{6}$/.test(code)) {
+    return res.status(400).json({ error: 'Ingrese el documento y el código de seis dígitos recibido.' });
+  }
+
+  const record = findContinuingInscription(db, documentNumber);
+  const verification = record?.editVerification;
+  if (!record || !verification) {
+    return res.status(400).json({ error: 'El código no es válido o ya venció. Solicite uno nuevo.' });
+  }
+
+  const codeExpiresAt = Number(verification.expiresAt);
+  if (!Number.isFinite(codeExpiresAt) || Date.now() >= codeExpiresAt) {
+    delete record.editVerification;
+    await saveDatabase(db);
+    return res.status(400).json({ error: 'El código venció. Solicite uno nuevo.' });
+  }
+
+  if (verification.attempts >= MAX_EDIT_CODE_ATTEMPTS) {
+    delete record.editVerification;
+    await saveDatabase(db);
+    return res.status(429).json({ error: 'Se agotaron los intentos. Solicite un código nuevo.' });
+  }
+
+  if (!matchesEditCredential(record.id, code, verification.codeHash)) {
+    verification.attempts += 1;
+    if (verification.attempts >= MAX_EDIT_CODE_ATTEMPTS) {
+      delete record.editVerification;
+      await saveDatabase(db);
+      return res.status(429).json({ error: 'Se agotaron los intentos. Solicite un código nuevo después de diez minutos.' });
+    }
+    await saveDatabase(db);
+    return res.status(400).json({ error: 'El código ingresado no es válido.' });
+  }
+
+  const editToken = randomBytes(32).toString('hex');
+  record.editTokenHash = hashEditCredential(record.id, editToken);
+  record.editTokenExpiresAt = Date.now() + EDIT_TOKEN_LIFETIME_MS;
+  delete record.editVerification;
+  await saveDatabase(db);
+
+  return res.json({ editToken });
+}));
+
+app.put('/api/public/inscriptions/edit', asyncHandler(async (req, res) => {
+  const db = getRequestDatabase(req);
+  res.setHeader('Cache-Control', 'no-store');
+  const documentNumber = typeof req.body?.documentNumber === 'string'
+    ? req.body.documentNumber.trim()
+    : '';
+  const editToken = typeof req.body?.editToken === 'string' ? req.body.editToken : '';
+  const { student, guardian } = req.body || {};
+
+  if (
+    !documentNumber || documentNumber.length > 50 || !editToken ||
+    !student || typeof student !== 'object' || Array.isArray(student) ||
+    !guardian || typeof guardian !== 'object' || Array.isArray(guardian)
+  ) {
+    return res.status(400).json({ error: 'Faltan datos para actualizar la inscripción.' });
+  }
+
+  const record = findContinuingInscription(db, documentNumber);
+  const editTokenExpiresAt = Number(record?.editTokenExpiresAt);
+  if (!record || !record.editTokenHash || !Number.isFinite(editTokenExpiresAt) || Date.now() >= editTokenExpiresAt) {
+    return res.status(403).json({ error: 'La autorización de edición venció. Verifique nuevamente su correo.' });
+  }
+  if (!matchesEditCredential(record.id, editToken, record.editTokenHash)) {
+    return res.status(403).json({ error: 'La autorización de edición no es válida.' });
+  }
+
+  const studentName = typeof student.fullName === 'string' ? student.fullName.trim() : '';
+  const studentDocument = typeof student.documentNumber === 'string' ? student.documentNumber.trim() : '';
+  const studentInstitution = typeof student.institution === 'string' ? student.institution.trim() : '';
+  const studentGrade = typeof student.grade === 'string' ? student.grade.trim() : '';
+  const studentVereda = typeof student.vereda === 'string' ? student.vereda.trim() : '';
+  const studentTypeOther = typeof student.documentTypeOther === 'string' ? student.documentTypeOther.trim() : '';
+  const studentSisbenLevel = typeof student.sisbenLevel === 'string' ? student.sisbenLevel.trim() : '';
+  const studentSisbenMunicipality = typeof student.sisbenMunicipality === 'string' ? student.sisbenMunicipality.trim() : '';
+  const studentHasSisben = typeof student.hasSisben === 'boolean' ? student.hasSisben : undefined;
+  const guardianName = typeof guardian.fullName === 'string' ? guardian.fullName.trim() : '';
+  const guardianDocument = typeof guardian.documentNumber === 'string' ? guardian.documentNumber.trim() : '';
+  const guardianEmail = typeof guardian.email === 'string' ? guardian.email.trim().toLowerCase() : '';
+  const guardianPhone = typeof guardian.phone === 'string' ? guardian.phone.replace(/[\s\-\(\)]/g, '') : '';
+  const guardianTypeOther = typeof guardian.documentTypeOther === 'string' ? guardian.documentTypeOther.trim() : '';
+  const guardianSisbenLevel = typeof guardian.sisbenLevel === 'string' ? guardian.sisbenLevel.trim() : '';
+  const guardianSisbenMunicipality = typeof guardian.sisbenMunicipality === 'string' ? guardian.sisbenMunicipality.trim() : '';
+  const guardianHasSisben = typeof guardian.hasSisben === 'boolean' ? guardian.hasSisben : undefined;
+  const documentTypes = ['Registro Civil', 'Tarjeta de identidad', 'Cédula de ciudadanía', 'PPT', 'Otro'];
+
+  if (
+    !studentName || !studentDocument || studentDocument.length > 50 ||
+    !documentTypes.includes(student.documentType) ||
+    (student.documentType === 'Otro' && !studentTypeOther) ||
+    !studentInstitution || !studentGrade || !studentVereda || studentHasSisben === undefined ||
+    !guardianName || !guardianDocument || guardianDocument.length > 50 ||
+    !documentTypes.includes(guardian.documentType) ||
+    (guardian.documentType === 'Otro' && !guardianTypeOther) ||
+    guardianHasSisben === undefined
+  ) {
+    return res.status(400).json({ error: 'Complete los datos obligatorios del estudiante y del acudiente.' });
+  }
+
+  if (studentHasSisben && (!studentSisbenLevel || !studentSisbenMunicipality)) {
+    return res.status(400).json({ error: 'Complete el nivel y municipio SISBÉN del estudiante.' });
+  }
+  if (guardianHasSisben && (!guardianSisbenLevel || !guardianSisbenMunicipality)) {
+    return res.status(400).json({ error: 'Complete el nivel y municipio SISBÉN del acudiente.' });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guardianEmail)) {
+    return res.status(400).json({ error: 'Ingrese un correo electrónico válido para el acudiente.' });
+  }
+  if (!/^\d{7,10}$/.test(guardianPhone)) {
+    return res.status(400).json({ error: 'Ingrese un teléfono válido de Colombia (7 a 10 dígitos).' });
+  }
+
+  const duplicateDocument = db.inscriptions.some((candidate: any) =>
+    candidate.id !== record.id &&
+    candidate.status === 'CONTINUA' &&
+    candidate.student?.documentNumber?.trim().toLocaleLowerCase('es-CO') === studentDocument.toLocaleLowerCase('es-CO')
+  );
+  if (duplicateDocument) {
+    return res.status(409).json({ error: 'Ya existe otra inscripción con ese documento de estudiante.' });
+  }
+
+  const selectedStop = db.busStops.find((stop: any) => stop.id === student.busStopId && stop.active);
+  const selectedInstitution = db.institutions.find((institution: any) =>
+    institution.fullName === studentInstitution && institution.active
+  );
+  if (!selectedStop || !selectedInstitution) {
+    return res.status(400).json({ error: 'Seleccione un paradero y una institución válidos.' });
+  }
+  const validStopsForVereda = getTransportStopNames(studentVereda)
+    .map(normalizeTransportName);
+  if (
+    !validStopsForVereda.includes(normalizeTransportName(selectedStop.name)) ||
+    gradeCodeFromLabel(studentGrade) === undefined ||
+    getTransportDestinations(studentVereda, studentGrade).length === 0
+  ) {
+    return res.status(400).json({ error: 'La combinación de vereda, grado y paradero no corresponde a una ruta válida.' });
+  }
+
+  record.student = {
+    ...record.student,
+    fullName: studentName,
+    documentType: student.documentType,
+    documentTypeOther: student.documentType === 'Otro' ? studentTypeOther : undefined,
+    documentNumber: studentDocument,
+    institution: selectedInstitution.fullName,
+    grade: studentGrade,
+    vereda: studentVereda,
+    hasSisben: studentHasSisben,
+    sisbenLevel: studentHasSisben ? studentSisbenLevel : undefined,
+    sisbenMunicipality: studentHasSisben ? studentSisbenMunicipality : undefined,
+    busStopId: selectedStop.id,
+    busStopName: selectedStop.name,
+    vigencia: 2027,
+  };
+  record.guardian = {
+    ...record.guardian,
+    fullName: guardianName,
+    documentType: guardian.documentType,
+    documentTypeOther: guardian.documentType === 'Otro' ? guardianTypeOther : undefined,
+    documentNumber: guardianDocument,
+    hasSisben: guardianHasSisben,
+    sisbenLevel: guardianHasSisben ? guardianSisbenLevel : undefined,
+    sisbenMunicipality: guardianHasSisben ? guardianSisbenMunicipality : undefined,
+    email: guardianEmail,
+    phone: guardianPhone,
+  };
+  record.notes = typeof student.notes === 'string' ? student.notes.trim() : record.notes;
+  record.updatedAt = new Date().toISOString();
+  delete record.editTokenHash;
+  delete record.editTokenExpiresAt;
+  delete record.editCodeSentAt;
+  logAudit(
+    db,
+    { name: 'Portal Ciudadano', id: 'portal-publico' },
+    'ACTUALIZACION_PUBLICA_INSCRIPCION',
+    'INSCRIPCION',
+    record.id,
+    'El acudiente actualizó la información tras verificar el código enviado a su correo registrado.'
+  );
+  await saveDatabase(db);
+
+  return res.json({ success: true, inscription: record });
+}));
 
 // 2. Public Inscription Submission Route
 app.post('/api/inscriptions', asyncHandler(async (req, res) => {
