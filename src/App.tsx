@@ -21,6 +21,7 @@ import { Navbar } from "./components/Navbar";
 import { StudentForm } from "./components/StudentForm";
 import { DeclineForm } from "./components/DeclineForm";
 import { SuccessConfirmation } from "./components/SuccessConfirmation";
+import { DocumentSearch } from "./components/DocumentSearch";
 import { AdminLogin } from "./components/AdminLogin";
 import { AdminDashboard } from "./components/AdminDashboard";
 import { AdminInscriptions } from "./components/AdminInscriptions";
@@ -344,6 +345,8 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+
+                <DocumentSearch />
 
                 {/* Informative Highlights */}
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

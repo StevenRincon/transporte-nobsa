@@ -548,6 +548,31 @@ app.get('/api/public/config', (req: Request, res: Response) => {
   });
 });
 
+app.post('/api/public/inscriptions/search', (req: Request, res: Response) => {
+  const db = getRequestDatabase(req);
+  res.setHeader('Cache-Control', 'no-store');
+  const documentNumber = typeof req.body?.documentNumber === 'string'
+    ? req.body.documentNumber.trim()
+    : '';
+
+  if (!documentNumber || documentNumber.length > 50) {
+    return res.status(400).json({ error: 'Ingrese un número de documento válido.' });
+  }
+
+  const normalizedDocument = documentNumber.toLocaleLowerCase('es-CO');
+  const inscription = db.inscriptions.find((record: any) =>
+    record.status === 'CONTINUA' &&
+    typeof record.student?.documentNumber === 'string' &&
+    record.student.documentNumber.trim().toLocaleLowerCase('es-CO') === normalizedDocument
+  );
+
+  if (!inscription) {
+    return res.status(404).json({ error: 'No encontramos un comprobante de inscripción con ese documento.' });
+  }
+
+  return res.json({ inscription });
+});
+
 // 2. Public Inscription Submission Route
 app.post('/api/inscriptions', asyncHandler(async (req, res) => {
   const db = getRequestDatabase(req);
