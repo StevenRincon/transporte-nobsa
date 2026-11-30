@@ -1,4 +1,4 @@
-import jsPDF from 'jspdf';
+import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import type { Inscription } from '../types/index.js';
 import { getTransportDestinations } from '../data/transportRoutes.js';
