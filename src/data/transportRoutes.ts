@@ -60,6 +60,7 @@ export const TRANSPORT_ROUTES: TransportRoute[] = [
   },
 
   { vereda: 'HORQUETA', paraderos: ['CANCHAS CRUZ'], grados: [-2, -1, 0], destino: 'IET NOBSA - KENNEDY' },
+  { vereda: 'HORQUETA', paraderos: ['CANCHAS CRUZ'], grados: primaryGrades, destino: 'IET NOBSA - KENNEDY' },
   { vereda: 'HORQUETA', paraderos: ['CANCHAS CRUZ'], grados: secondaryGrades, destino: 'IET NOBSA - CENTRAL' },
   { vereda: 'HORQUETA', paraderos: ['EL BOSQUE'], grados: highSchoolGrades, destino: 'IET NOBSA - CENTRAL' },
 
