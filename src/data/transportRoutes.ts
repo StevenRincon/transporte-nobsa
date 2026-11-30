@@ -138,7 +138,14 @@ export function getTransportStopNames(vereda: string): string[] {
   ];
 }
 
-export function getTransportDestinations(vereda: string, grade: string): string[] {
+export function getTransportDestinations(vereda: string, grade: string, institution?: string): string[] {
+  if (
+    institution &&
+    normalizeTransportName(institution) === normalizeTransportName('Técnico de Nazareth – Sede Central')
+  ) {
+    return ['IET Nazareth - Sede Central'];
+  }
+
   const gradeCode = gradeCodeFromLabel(grade);
   if (gradeCode === undefined) return [];
 

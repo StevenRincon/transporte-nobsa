@@ -14,7 +14,7 @@ export function generateInscriptionPDF(inscription: Inscription, download = true
   const student = inscription.student;
   const guardian = inscription.guardian;
   const calculatedDestinations = student?.vereda
-    ? getTransportDestinations(student.vereda, student.grade)
+    ? getTransportDestinations(student.vereda, student.grade, student.institution)
     : [];
   const calculatedDestination = calculatedDestinations.length === 1
     ? calculatedDestinations[0]

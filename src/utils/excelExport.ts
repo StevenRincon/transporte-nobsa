@@ -47,8 +47,8 @@ export function exportInscriptionsToExcel(inscriptions: Inscription[], filenameP
       'Grado': st?.grade || '',
       'Vereda': st?.vereda || '',
       'Destino': st?.vereda
-        ? (getTransportDestinations(st.vereda, st.grade).length === 1
-            ? getTransportDestinations(st.vereda, st.grade)[0]
+        ? (getTransportDestinations(st.vereda, st.grade, st.institution).length === 1
+            ? getTransportDestinations(st.vereda, st.grade, st.institution)[0]
             : 'Selección registrada por el acudiente')
         : '',
       'Tiene SISBÉN Estudiante': st?.hasSisben ? 'SÍ' : 'NO',

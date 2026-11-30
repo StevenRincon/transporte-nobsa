@@ -108,7 +108,7 @@ export const StudentForm: React.FC<StudentFormProps> = ({
       };
       return sortCode(a) - sortCode(b);
     });
-  const availableDestinations = getTransportDestinations(studentVereda, studentGrade);
+  const availableDestinations = getTransportDestinations(studentVereda, studentGrade, studentInstitution);
   const destination = availableDestinations.length === 1
     ? availableDestinations[0]
     : availableDestinations.includes(selectedDestination)

@@ -564,6 +564,7 @@ export const AdminInscriptions: React.FC<AdminInscriptionsProps> = ({
                           ? getTransportDestinations(
                               viewingInscription.student.vereda,
                               viewingInscription.student.grade,
+                              viewingInscription.student.institution,
                             )
                           : [];
                         return destinations.length === 1

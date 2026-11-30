@@ -962,7 +962,7 @@ app.put('/api/public/inscriptions/edit', asyncHandler(async (req, res) => {
   if (
     !validStopsForVereda.includes(normalizeTransportName(selectedStop.name)) ||
     gradeCodeFromLabel(studentGrade) === undefined ||
-    getTransportDestinations(studentVereda, studentGrade).length === 0
+    getTransportDestinations(studentVereda, studentGrade, studentInstitution).length === 0
   ) {
     return res.status(400).json({ error: 'La combinación de vereda, grado y paradero no corresponde a una ruta válida.' });
   }

@@ -32,7 +32,7 @@ export const SuccessConfirmation: React.FC<SuccessConfirmationProps> = ({
   const [copied, setCopied] = useState(false);
   const student = inscription.student;
   const calculatedDestinations = student?.vereda
-    ? getTransportDestinations(student.vereda, student.grade)
+    ? getTransportDestinations(student.vereda, student.grade, student.institution)
     : [];
   const calculatedDestination = calculatedDestinations.length === 1
     ? calculatedDestinations[0]
