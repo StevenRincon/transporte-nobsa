@@ -182,6 +182,23 @@ export default function App() {
     return () => window.removeEventListener("nobsa-auth-expired", handleExpiredSession);
   }, []);
 
+  useEffect(() => {
+    const scrollToDocumentSearch = () => {
+      if (
+        !configLoading &&
+        currentView === "citizen" &&
+        citizenStep === "initial-question" &&
+        window.location.hash === "#buscar-comprobante"
+      ) {
+        document.getElementById("buscar-comprobante")?.scrollIntoView({ block: "start" });
+      }
+    };
+
+    scrollToDocumentSearch();
+    window.addEventListener("hashchange", scrollToDocumentSearch);
+    return () => window.removeEventListener("hashchange", scrollToDocumentSearch);
+  }, [configLoading, currentView, citizenStep]);
+
   // Admin Auth Handlers
   const handleAdminLogin = (user: any, token: string) => {
     setAdminUser(user);

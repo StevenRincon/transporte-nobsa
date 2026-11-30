@@ -130,7 +130,10 @@ export const DocumentSearch: React.FC<DocumentSearchProps> = ({
   };
 
   return (
-    <section className="bg-white rounded-3xl p-6 sm:p-8 shadow-xl border border-slate-200">
+    <section
+      id="buscar-comprobante"
+      className="scroll-mt-28 bg-white rounded-3xl p-6 sm:p-8 shadow-xl border border-slate-200"
+    >
       <div className={isEditing ? 'w-full' : 'max-w-xl mx-auto'}>
         <div className="flex items-start gap-3 mb-5">
           <div className="w-11 h-11 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center flex-shrink-0">
