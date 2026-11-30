@@ -340,6 +340,7 @@ function getInitialData() {
     inscriptions: [],
     auditLogs: initialAuditLogs,
     emailCampaigns: [],
+    emailCampaignDeliveries: [],
   };
 }
 
@@ -360,6 +361,16 @@ interface DbSchema {
   inscriptions: any[];
   auditLogs: any[];
   emailCampaigns: EmailCampaign[];
+  emailCampaignDeliveries: EmailCampaignDelivery[];
+}
+
+interface EmailCampaignDelivery {
+  campaignId: string;
+  type: 'notice' | 'receipt';
+  inscriptionId: string;
+  email: string;
+  status: 'sent' | 'uncertain';
+  sentAt: string;
 }
 
 interface EmailCampaignFailure {
@@ -378,11 +389,17 @@ interface EmailCampaign {
   sentCount: number;
   failedCount: number;
   failedInscriptionIds: string[];
+  skippedCount?: number;
   failures?: EmailCampaignFailure[];
   status: 'RUNNING' | 'COMPLETED';
   lockUntil?: number;
-  processing?: { index: number; inscriptionId: string };
+  processing?: { index: number; inscriptionId: string; email?: string };
+  retryAfter?: number;
   completedAt?: string;
+}
+
+function getEmailDeliveryKey(type: EmailCampaign['type'], inscriptionId: string, email: string) {
+  return JSON.stringify([type, inscriptionId, email.trim().toLowerCase()]);
 }
 
 type StoredDbSchema = DbSchema & { _id: string };
@@ -405,7 +422,7 @@ function normalizeDatabase(parsed: unknown): DbSchema {
 
   const data = parsed as Partial<DbSchema>;
   const defaults = getDefaultDatabase();
-  return {
+  const normalized: DbSchema = {
     nextSequentialId: Number.isInteger(data.nextSequentialId) ? data.nextSequentialId! : defaults.nextSequentialId,
     busStops: Array.isArray(data.busStops) ? data.busStops : structuredClone(defaults.busStops),
     institutions: Array.isArray(data.institutions) ? data.institutions : structuredClone(defaults.institutions),
@@ -421,7 +438,40 @@ function normalizeDatabase(parsed: unknown): DbSchema {
       : [],
     auditLogs: Array.isArray(data.auditLogs) ? data.auditLogs : structuredClone(defaults.auditLogs),
     emailCampaigns: Array.isArray(data.emailCampaigns) ? data.emailCampaigns : [],
+    emailCampaignDeliveries: Array.isArray(data.emailCampaignDeliveries) ? data.emailCampaignDeliveries : [],
   };
+
+  const deliveryKeys = new Set(normalized.emailCampaignDeliveries.map((delivery) =>
+    getEmailDeliveryKey(delivery.type, delivery.inscriptionId, delivery.email)
+  ));
+  for (const campaign of normalized.emailCampaigns) {
+    const recipientIds = Array.isArray(campaign.recipientIds) ? campaign.recipientIds : [];
+    const processedCount = Number.isInteger(campaign.nextIndex)
+      ? Math.min(Math.max(campaign.nextIndex, 0), recipientIds.length)
+      : 0;
+    const failedIds = new Set(campaign.failedInscriptionIds || []);
+    for (let index = 0; index < processedCount; index += 1) {
+      const inscriptionId = recipientIds[index];
+      if (failedIds.has(inscriptionId)) continue;
+      const inscription = normalized.inscriptions.find((item: any) => item.id === inscriptionId);
+      const email = inscription?.guardian?.email;
+      if (typeof email !== 'string' || !email.trim()) continue;
+
+      const key = getEmailDeliveryKey(campaign.type, inscriptionId, email);
+      if (deliveryKeys.has(key)) continue;
+      normalized.emailCampaignDeliveries.push({
+        campaignId: campaign.id,
+        type: campaign.type,
+        inscriptionId,
+        email: email.trim(),
+        status: 'sent',
+        sentAt: campaign.completedAt || campaign.createdAt,
+      });
+      deliveryKeys.add(key);
+    }
+  }
+
+  return normalized;
 }
 
 function readLegacyDatabase(): DbSchema | undefined {
@@ -671,16 +721,39 @@ function getSmtpSettings() {
   };
 }
 
+let cachedMailTransporter: {
+  key: string;
+  transporter: ReturnType<typeof nodemailer.createTransport>;
+} | undefined;
+
 function createMailTransporter(settings: NonNullable<ReturnType<typeof getSmtpSettings>>) {
-  if (settings.provider === 'gmail') {
-    return nodemailer.createTransport({ service: 'gmail', auth: settings.auth });
+  const cacheKey = settings.provider === 'gmail'
+    ? `gmail:${settings.auth.user}`
+    : `smtp:${settings.host}:${settings.port}:${settings.auth.user}`;
+  if (cachedMailTransporter?.key === cacheKey) {
+    return cachedMailTransporter.transporter;
   }
-  return nodemailer.createTransport({
-    host: settings.host,
-    port: settings.port,
-    secure: settings.secure,
-    auth: settings.auth,
-  });
+
+  cachedMailTransporter?.transporter.close();
+  const transporter = settings.provider === 'gmail'
+    ? nodemailer.createTransport({
+        service: 'gmail',
+        auth: settings.auth,
+        pool: true,
+        maxConnections: 1,
+        maxMessages: 100,
+      })
+    : nodemailer.createTransport({
+        host: settings.host,
+        port: settings.port,
+        secure: settings.secure,
+        auth: settings.auth,
+        pool: true,
+        maxConnections: 1,
+        maxMessages: 100,
+      });
+  cachedMailTransporter = { key: cacheKey, transporter };
+  return transporter;
 }
 
 app.post('/api/public/inscriptions/edit/request-code', asyncHandler(async (req, res) => {
@@ -1660,7 +1733,9 @@ function getCampaignSummary(campaign: EmailCampaign, inscriptions: any[]) {
     sentCount: campaign.sentCount,
     failedCount: campaign.failedCount,
     nextIndex: campaign.nextIndex,
+    skippedCount: campaign.skippedCount ?? 0,
     failures,
+    retryAfter: campaign.retryAfter,
   };
 }
 
@@ -1683,8 +1758,14 @@ function getMailFailureReason(error: unknown) {
   return [code, message].filter(Boolean).join(': ').replace(/\s+/g, ' ').trim().slice(0, 500);
 }
 
+function isGmailAuthRateLimit(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  return /Too many login attempts/i.test(message) && /454[\s-]*4\.7\.0/i.test(message);
+}
+
 const EMAIL_CAMPAIGN_BATCH_SIZE = 5;
 const EMAIL_CAMPAIGN_LOCK_MS = 2 * 60 * 1000;
+const EMAIL_CAMPAIGN_AUTH_RETRY_DELAY_MS = 15 * 60 * 1000;
 
 app.get('/api/admin/communications/summary', authenticateToken, requireStaff, (req: AuthRequest, res: Response) => {
   const db = getRequestDatabase(req);
@@ -1768,14 +1849,26 @@ app.post('/api/admin/communications/campaigns', authenticateToken, requireStaff,
     return res.status(409).json({ error: 'Ya hay una campaña en curso. Reanúdela antes de iniciar otra.' });
   }
 
-  const recipientIds = db.inscriptions
+  const eligibleInscriptions = db.inscriptions.filter((inscription: any) =>
+    inscription.status === 'CONTINUA' && isValidEmail(inscription.guardian?.email)
+  );
+  const sentKeys = new Set(db.emailCampaignDeliveries.map((delivery) =>
+    getEmailDeliveryKey(delivery.type, delivery.inscriptionId, delivery.email)
+  ));
+  const recipientIds = eligibleInscriptions
     .filter((inscription: any) =>
-      inscription.status === 'CONTINUA' && isValidEmail(inscription.guardian?.email)
+      !sentKeys.has(getEmailDeliveryKey(type, inscription.id, inscription.guardian.email))
     )
     .map((inscription: any) => inscription.id);
+  const skippedCount = eligibleInscriptions.length - recipientIds.length;
 
-  if (recipientIds.length === 0) {
+  if (eligibleInscriptions.length === 0) {
     return res.status(400).json({ error: 'No hay inscripciones de continuidad con un correo válido de acudiente.' });
+  }
+  if (recipientIds.length === 0) {
+    return res.status(409).json({
+      error: 'Todos los destinatarios elegibles ya recibieron esta comunicación para esta inscripción. No se enviaron correos.',
+    });
   }
 
   const campaign: EmailCampaign = {
@@ -1788,6 +1881,7 @@ app.post('/api/admin/communications/campaigns', authenticateToken, requireStaff,
     sentCount: 0,
     failedCount: 0,
     failedInscriptionIds: [],
+    skippedCount,
     status: 'RUNNING',
   };
   db.emailCampaigns.push(campaign);
@@ -1798,7 +1892,7 @@ app.post('/api/admin/communications/campaigns', authenticateToken, requireStaff,
     'INICIO_ENVIO_MASIVO_CORREOS',
     'USUARIO',
     campaign.id,
-    `Campaña ${type} iniciada para ${recipientIds.length} acudientes.`
+    `Campaña ${type} iniciada para ${recipientIds.length} acudientes; ${skippedCount} destinatarios omitidos porque ya recibieron la comunicación.`
   );
   await saveDatabase(db);
 
@@ -1815,6 +1909,17 @@ app.post('/api/admin/communications/campaigns/:id/process', authenticateToken, r
     return res.json({ campaign: getCampaignSummary(campaign, db.inscriptions), completed: true });
   }
 
+  if (campaign.retryAfter && campaign.retryAfter > Date.now()) {
+    const retryTime = new Date(campaign.retryAfter).toLocaleTimeString('es-CO', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    return res.status(429).json({
+      error: `Gmail limitó temporalmente los inicios de sesión. La campaña está pausada; puede reanudarla después de las ${retryTime}.`,
+    });
+  }
+  delete campaign.retryAfter;
+
   const settings = getSmtpSettings();
   if (!settings) {
     return res.status(503).json({ error: 'El envío de correo no está configurado en el servidor.' });
@@ -1826,11 +1931,28 @@ app.post('/api/admin/communications/campaigns/:id/process', authenticateToken, r
   }
   if (campaign.processing) {
     const interruptedInscription = db.inscriptions.find((item: any) => item.id === campaign.processing!.inscriptionId);
+    const interruptedEmail = campaign.processing.email || interruptedInscription?.guardian?.email;
+    if (typeof interruptedEmail === 'string' && interruptedEmail.trim()) {
+      const deliveryKey = getEmailDeliveryKey(campaign.type, campaign.processing.inscriptionId, interruptedEmail);
+      const hasPreviousDelivery = db.emailCampaignDeliveries.some((delivery) =>
+        getEmailDeliveryKey(delivery.type, delivery.inscriptionId, delivery.email) === deliveryKey
+      );
+      if (!hasPreviousDelivery) {
+        db.emailCampaignDeliveries.push({
+          campaignId: campaign.id,
+          type: campaign.type,
+          inscriptionId: campaign.processing.inscriptionId,
+          email: interruptedEmail.trim(),
+          status: 'uncertain',
+          sentAt: new Date().toISOString(),
+        });
+      }
+    }
     recordCampaignFailure(
       campaign,
       campaign.processing.inscriptionId,
-      interruptedInscription?.guardian?.email,
-      'No fue posible confirmar la entrega porque el proceso se interrumpió. Verifique antes de reenviar para evitar duplicados.'
+      interruptedEmail,
+      'Entrega incierta: el proceso se interrumpió y no se pudo confirmar si el servicio aceptó el correo. Se omitirá en nuevos envíos para evitar duplicados; verifique manualmente antes de reenviarlo.'
     );
     campaign.nextIndex = Math.max(campaign.nextIndex, campaign.processing.index + 1);
     delete campaign.processing;
@@ -1856,7 +1978,7 @@ app.post('/api/admin/communications/campaigns/:id/process', authenticateToken, r
       continue;
     }
 
-    campaign.processing = { index, inscriptionId };
+    campaign.processing = { index, inscriptionId, email: inscription.guardian.email.trim() };
     campaign.lockUntil = Date.now() + EMAIL_CAMPAIGN_LOCK_MS;
     await saveDatabase(db);
 
@@ -1878,7 +2000,29 @@ app.post('/api/admin/communications/campaigns/:id/process', authenticateToken, r
         attachments,
       });
       campaign.sentCount += 1;
+      db.emailCampaignDeliveries.push({
+        campaignId: campaign.id,
+        type: campaign.type,
+        inscriptionId,
+        email: inscription.guardian.email.trim(),
+        status: 'sent',
+        sentAt: new Date().toISOString(),
+      });
     } catch (error) {
+      if (isGmailAuthRateLimit(error)) {
+        campaign.retryAfter = Date.now() + EMAIL_CAMPAIGN_AUTH_RETRY_DELAY_MS;
+        delete campaign.processing;
+        delete campaign.lockUntil;
+        await saveDatabase(db);
+        const retryTime = new Date(campaign.retryAfter).toLocaleTimeString('es-CO', {
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+        return res.status(429).json({
+          error: `Gmail limitó temporalmente los inicios de sesión. La campaña se pausó sin marcar este correo como fallido; reanúdela después de las ${retryTime}.`,
+        });
+      }
+
       const reason = getMailFailureReason(error);
       recordCampaignFailure(campaign, inscriptionId, inscription.guardian?.email, reason);
       console.error('Falló un correo de la campaña:', {

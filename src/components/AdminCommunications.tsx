@@ -27,7 +27,9 @@ interface Campaign {
   sentCount: number;
   failedCount: number;
   nextIndex: number;
+  skippedCount: number;
   failures: CampaignFailure[];
+  retryAfter?: number;
 }
 
 interface CommunicationsSummary {
@@ -135,7 +137,7 @@ export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token 
     if (!summary || summary.eligibleRecipients === 0 || campaign?.status === 'RUNNING') return;
     const typeLabel = type === 'receipt' ? 'comprobantes PDF personalizados' : 'aviso informativo';
     const confirmation = window.confirm(
-      `Se enviará un correo individual con ${typeLabel} a ${summary.eligibleRecipients} acudientes con inscripción activa. ¿Desea continuar?`,
+      `Se enviará un correo individual con ${typeLabel} a los acudientes elegibles que aún no hayan recibido esta misma comunicación para su inscripción. Los envíos confirmados o de resultado incierto se omitirán para evitar duplicados. ¿Desea continuar?`,
     );
     if (!confirmation) return;
 
@@ -345,7 +347,14 @@ export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token 
                 </p>
                 <p className="mt-1 text-xs text-slate-600">
                   Procesados {campaign.nextIndex} de {campaign.total} · Enviados {campaign.sentCount} · Fallidos {campaign.failedCount}
+                  {campaign.skippedCount > 0 && ` · Omitidos para evitar reenvíos ${campaign.skippedCount}`}
                 </p>
+                {campaign.retryAfter && (
+                  <p className="mt-1 text-xs font-semibold text-amber-800">
+                    Gmail pausó temporalmente el envío. Puede reanudarlo después de las{' '}
+                    {new Date(campaign.retryAfter).toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' })}.
+                  </p>
+                )}
               </div>
               {campaign.status === 'RUNNING' && (
                 <button

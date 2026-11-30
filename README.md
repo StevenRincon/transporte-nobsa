@@ -1,6 +1,3 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
 
 # Transporte Escolar Nobsa 2027
 
@@ -23,7 +20,7 @@ La consola del navegador muestra si `/api/health` pudo leer MongoDB. Un `404` pa
 
 En la primera conexión, el servidor migra `data/database.json` si está disponible; si no, inicializa los colegios, grados, paraderos y usuarios base.
 
-Desde **Acceso Funcionarios > Correos a acudientes** se puede enviar un correo de prueba y lanzar campañas para inscripciones de continuidad con correo válido. Los comprobantes se envían individualmente como PDF adjunto al acudiente de cada registro. Al finalizar una campaña, la pantalla muestra los destinatarios fallidos y permite descargar un reporte CSV con el correo, el motivo y la fecha del fallo. Las campañas anteriores a esta función no guardaron el motivo. Revise primero la prueba y tenga en cuenta los límites de envío de Gmail.
+Desde **Acceso Funcionarios > Correos a acudientes** se puede enviar un correo de prueba y lanzar campañas para inscripciones de continuidad con correo válido. Los comprobantes se envían individualmente como PDF adjunto al acudiente de cada registro. Cada entrega aceptada se registra por tipo de campaña, inscripción y email; al lanzar de nuevo la misma campaña, los destinatarios con una entrega confirmada se omiten. Si el proceso se interrumpe cuando el resultado del envío no se puede confirmar, también se omite ese destinatario en nuevos envíos para evitar duplicados, y se indica que debe verificarse manualmente. Al finalizar, la pantalla muestra los destinatarios fallidos y permite descargar un reporte CSV con el correo, el motivo y la fecha del fallo. Las campañas anteriores a esta función no guardaron el motivo. El transporte SMTP reutiliza una conexión para evitar autenticaciones repetidas; si Gmail devuelve un límite temporal de autenticación, la campaña se pausa 15 minutos sin marcar como fallido al destinatario en curso y se puede reanudar después. Revise primero la prueba y tenga en cuenta los límites de envío de Gmail.
 
 ## Desarrollo local
 
