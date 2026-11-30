@@ -2,6 +2,7 @@ import React, { FormEvent, useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Download,
   FileText,
   LoaderCircle,
   Mail,
@@ -12,6 +13,12 @@ import {
 
 type CampaignType = 'notice' | 'receipt';
 
+interface CampaignFailure {
+  email: string;
+  reason: string;
+  failedAt: string;
+}
+
 interface Campaign {
   id: string;
   type: CampaignType;
@@ -20,12 +27,14 @@ interface Campaign {
   sentCount: number;
   failedCount: number;
   nextIndex: number;
+  failures: CampaignFailure[];
 }
 
 interface CommunicationsSummary {
   eligibleRecipients: number;
   mailProvider: 'gmail' | 'smtp' | null;
   activeCampaign: Campaign | null;
+  latestCampaign: Campaign | null;
 }
 
 interface AdminCommunicationsProps {
@@ -58,7 +67,7 @@ export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token 
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'No fue posible consultar los destinatarios.');
       setSummary(data);
-      if (data.activeCampaign) setCampaign(data.activeCampaign);
+      setCampaign(data.activeCampaign ?? data.latestCampaign ?? null);
     } catch (fetchError) {
       setError(fetchError instanceof Error ? fetchError.message : 'Error al cargar las comunicaciones.');
     } finally {
@@ -151,6 +160,26 @@ export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token 
     } finally {
       setStartingCampaign(false);
     }
+  };
+
+  const downloadFailureReport = (failedCampaign: Campaign) => {
+    const escapeCsvCell = (value: string) => {
+      const safeValue = /^[\s]*[=+\-@]/.test(value) ? `'${value}` : value;
+      return `"${safeValue.replace(/"/g, '""').replace(/[\r\n]/g, ' ')}"`;
+    };
+    const rows = [
+      ['Correo', 'Motivo', 'Fecha del fallo'],
+      ...failedCampaign.failures.map((failure) => [failure.email, failure.reason, failure.failedAt]),
+    ];
+    const csv = `\uFEFF${rows.map((row) => row.map(escapeCsvCell).join(';')).join('\r\n')}`;
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `reporte-fallos-${failedCampaign.type}-${failedCampaign.id}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const sending = startingCampaign || processingCampaign;
@@ -334,6 +363,58 @@ export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token 
               <div className="h-full rounded-full bg-blue-700 transition-all" style={{ width: `${progress}%` }} />
             </div>
           </div>
+        )}
+
+        {campaign?.status === 'COMPLETED' && campaign.failedCount > 0 && (
+          <section className="mt-4 rounded-xl border border-red-200 bg-red-50 p-4">
+            <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+              <div>
+                <h4 className="font-bold text-red-900">Reporte de correos fallidos</h4>
+                <p className="mt-1 text-xs text-red-800">
+                  {campaign.failures.length} destinatarios con su motivo de fallo. Las campañas anteriores a esta mejora podrían no tener el motivo registrado.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => downloadFailureReport(campaign)}
+                disabled={!campaign.failures.length}
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-red-300 bg-white px-4 py-2 text-xs font-bold text-red-800 hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Download className="h-4 w-4" />
+                Descargar reporte CSV
+              </button>
+            </div>
+            {campaign.failures.length > 0 && (
+              <div className="mt-4 max-h-80 overflow-auto rounded-lg border border-red-200 bg-white">
+                <table className="w-full min-w-[560px] text-left text-xs">
+                  <thead className="sticky top-0 bg-red-100 text-red-900">
+                    <tr>
+                      <th className="px-3 py-2 font-bold">Correo</th>
+                      <th className="px-3 py-2 font-bold">Motivo</th>
+                      <th className="px-3 py-2 font-bold">Fecha</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {campaign.failures.map((failure, index) => (
+                      <tr key={`${campaign.id}-${index}`} className="border-t border-slate-100 align-top">
+                        <td className="px-3 py-2 text-slate-800">{failure.email}</td>
+                        <td className="px-3 py-2 text-slate-700">{failure.reason}</td>
+                        <td className="whitespace-nowrap px-3 py-2 text-slate-600">
+                          {failure.failedAt ? new Date(failure.failedAt).toLocaleString('es-CO') : 'No registrada'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        )}
+
+        {campaign?.status === 'COMPLETED' && campaign.failedCount === 0 && (
+          <p className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm font-semibold text-emerald-800">
+            Todos los correos de esta campaña se enviaron sin errores.
+          </p>
         )}
 
         {!loading && summary?.eligibleRecipients === 0 && (

@@ -362,6 +362,12 @@ interface DbSchema {
   emailCampaigns: EmailCampaign[];
 }
 
+interface EmailCampaignFailure {
+  email: string;
+  reason: string;
+  failedAt: string;
+}
+
 interface EmailCampaign {
   id: string;
   type: 'notice' | 'receipt';
@@ -372,6 +378,7 @@ interface EmailCampaign {
   sentCount: number;
   failedCount: number;
   failedInscriptionIds: string[];
+  failures?: EmailCampaignFailure[];
   status: 'RUNNING' | 'COMPLETED';
   lockUntil?: number;
   processing?: { index: number; inscriptionId: string };
@@ -1634,7 +1641,17 @@ function createTestInscription(): Inscription {
   };
 }
 
-function getCampaignSummary(campaign: EmailCampaign) {
+function getCampaignSummary(campaign: EmailCampaign, inscriptions: any[]) {
+  const failures = campaign.failures ?? (campaign.failedInscriptionIds || []).map((inscriptionId) => {
+    const inscription = inscriptions.find((item) => item.id === inscriptionId);
+    const email = inscription?.guardian?.email;
+    return {
+      email: typeof email === 'string' && email.trim() ? email.trim() : 'No disponible',
+      reason: 'El motivo del fallo no fue guardado por la versión anterior del sistema.',
+      failedAt: '',
+    };
+  });
+
   return {
     id: campaign.id,
     type: campaign.type,
@@ -1643,7 +1660,27 @@ function getCampaignSummary(campaign: EmailCampaign) {
     sentCount: campaign.sentCount,
     failedCount: campaign.failedCount,
     nextIndex: campaign.nextIndex,
+    failures,
   };
+}
+
+function recordCampaignFailure(campaign: EmailCampaign, inscriptionId: string, email: unknown, reason: string) {
+  campaign.failedCount += 1;
+  campaign.failedInscriptionIds.push(inscriptionId);
+  campaign.failures ??= [];
+  campaign.failures.push({
+    email: typeof email === 'string' && email.trim() ? email.trim() : 'No registrado',
+    reason: reason.replace(/\s+/g, ' ').trim().slice(0, 500),
+    failedAt: new Date().toISOString(),
+  });
+}
+
+function getMailFailureReason(error: unknown) {
+  const message = error instanceof Error ? error.message : 'Error no identificado del servicio de correo.';
+  const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+    ? error.code
+    : '';
+  return [code, message].filter(Boolean).join(': ').replace(/\s+/g, ' ').trim().slice(0, 500);
 }
 
 const EMAIL_CAMPAIGN_BATCH_SIZE = 5;
@@ -1655,13 +1692,15 @@ app.get('/api/admin/communications/summary', authenticateToken, requireStaff, (r
     inscription.status === 'CONTINUA' && isValidEmail(inscription.guardian?.email)
   ).length;
   const activeCampaign = [...db.emailCampaigns].reverse().find((campaign) => campaign.status === 'RUNNING');
+  const latestCampaign = db.emailCampaigns.at(-1);
   const mailSettings = getSmtpSettings();
 
   res.setHeader('Cache-Control', 'no-store');
   return res.json({
     eligibleRecipients,
     mailProvider: mailSettings?.provider || null,
-    activeCampaign: activeCampaign ? getCampaignSummary(activeCampaign) : null,
+    activeCampaign: activeCampaign ? getCampaignSummary(activeCampaign, db.inscriptions) : null,
+    latestCampaign: latestCampaign ? getCampaignSummary(latestCampaign, db.inscriptions) : null,
   });
 });
 
@@ -1763,7 +1802,7 @@ app.post('/api/admin/communications/campaigns', authenticateToken, requireStaff,
   );
   await saveDatabase(db);
 
-  return res.status(201).json({ campaign: getCampaignSummary(campaign) });
+  return res.status(201).json({ campaign: getCampaignSummary(campaign, db.inscriptions) });
 }));
 
 app.post('/api/admin/communications/campaigns/:id/process', authenticateToken, requireStaff, asyncHandler(async (req: AuthRequest, res: Response) => {
@@ -1773,7 +1812,7 @@ app.post('/api/admin/communications/campaigns/:id/process', authenticateToken, r
     return res.status(404).json({ error: 'No se encontró la campaña de correo.' });
   }
   if (campaign.status === 'COMPLETED') {
-    return res.json({ campaign: getCampaignSummary(campaign), completed: true });
+    return res.json({ campaign: getCampaignSummary(campaign, db.inscriptions), completed: true });
   }
 
   const settings = getSmtpSettings();
@@ -1786,8 +1825,13 @@ app.post('/api/admin/communications/campaigns/:id/process', authenticateToken, r
     return res.status(409).json({ error: 'La campaña ya se está procesando. Espere y vuelva a consultar el avance.' });
   }
   if (campaign.processing) {
-    campaign.failedCount += 1;
-    campaign.failedInscriptionIds.push(campaign.processing.inscriptionId);
+    const interruptedInscription = db.inscriptions.find((item: any) => item.id === campaign.processing!.inscriptionId);
+    recordCampaignFailure(
+      campaign,
+      campaign.processing.inscriptionId,
+      interruptedInscription?.guardian?.email,
+      'No fue posible confirmar la entrega porque el proceso se interrumpió. Verifique antes de reenviar para evitar duplicados.'
+    );
     campaign.nextIndex = Math.max(campaign.nextIndex, campaign.processing.index + 1);
     delete campaign.processing;
   }
@@ -1801,8 +1845,12 @@ app.post('/api/admin/communications/campaigns/:id/process', authenticateToken, r
     const inscriptionId = campaign.recipientIds[index];
     const inscription = db.inscriptions.find((item: any) => item.id === inscriptionId);
     if (!inscription || inscription.status !== 'CONTINUA' || !isValidEmail(inscription.guardian?.email)) {
-      campaign.failedCount += 1;
-      campaign.failedInscriptionIds.push(inscriptionId);
+      const reason = !inscription
+        ? 'No se encontró la inscripción en la base de datos.'
+        : inscription.status !== 'CONTINUA'
+          ? 'La inscripción ya no está en estado de continuidad.'
+          : 'El correo del acudiente está vacío o no tiene un formato válido.';
+      recordCampaignFailure(campaign, inscriptionId, inscription?.guardian?.email, reason);
       campaign.nextIndex += 1;
       await saveDatabase(db);
       continue;
@@ -1831,12 +1879,12 @@ app.post('/api/admin/communications/campaigns/:id/process', authenticateToken, r
       });
       campaign.sentCount += 1;
     } catch (error) {
-      campaign.failedCount += 1;
-      campaign.failedInscriptionIds.push(inscriptionId);
+      const reason = getMailFailureReason(error);
+      recordCampaignFailure(campaign, inscriptionId, inscription.guardian?.email, reason);
       console.error('Falló un correo de la campaña:', {
         campaignId: campaign.id,
         inscriptionId,
-        error: error instanceof Error ? error.message : 'Error desconocido',
+        error: reason,
       });
     }
 
@@ -1863,7 +1911,7 @@ app.post('/api/admin/communications/campaigns/:id/process', authenticateToken, r
 
   await saveDatabase(db);
   return res.json({
-    campaign: getCampaignSummary(campaign),
+    campaign: getCampaignSummary(campaign, db.inscriptions),
     completed: campaign.status === 'COMPLETED',
   });
 }));
