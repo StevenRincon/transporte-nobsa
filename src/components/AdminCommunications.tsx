@@ -110,20 +110,19 @@ export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token 
     setError(null);
     setMessage(null);
     try {
-      let completed = false;
-      while (!completed) {
-        const response = await fetch(`/api/admin/communications/campaigns/${campaignId}/process`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || 'No fue posible continuar la campaña.');
-        setCampaign(data.campaign);
-        completed = data.completed;
+      const response = await fetch(`/api/admin/communications/campaigns/${campaignId}/process`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'No fue posible continuar la campaña.');
+      setCampaign(data.campaign);
+      if (data.completed) {
+        setMessage('La campaña terminó. Revise el resumen de enviados y fallidos.');
+        await fetchSummary();
+      } else {
+        setMessage(`Lote enviado: ${data.campaign.sentCount} correos completados. Revise el avance y haga clic para autorizar el siguiente lote.`);
       }
-      setMessage('La campaña terminó. Revise el resumen de enviados y fallidos.');
-      await fetchSummary();
-      setCampaign((previous) => previous ? { ...previous, status: 'COMPLETED' } : previous);
     } catch (processError) {
       const processErrorMessage = processError instanceof Error ? processError.message : 'Error al procesar la campaña.';
       await fetchSummary();
@@ -156,7 +155,7 @@ export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token 
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'No fue posible iniciar la campaña.');
       setCampaign(data.campaign);
-      await processCampaign(data.campaign.id);
+      setMessage('La campaña quedó preparada y todavía no se ha enviado ningún correo. Haga clic en “Enviar siguiente lote” cuando autorice el envío.');
     } catch (startError) {
       setError(startError instanceof Error ? startError.message : 'Error al iniciar el envío masivo.');
     } finally {
@@ -199,7 +198,7 @@ export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token 
               Envío de correos a acudientes
             </h2>
             <p className="mt-2 max-w-3xl text-sm text-slate-600">
-              El sistema envía cada correo por separado. Los comprobantes PDF se adjuntan únicamente al correo del acudiente correspondiente.
+              Los correos masivos solo se envían cuando un funcionario lo autoriza desde este panel. Cada clic envía un lote de hasta cinco destinatarios; preparar una campaña no envía correos.
             </p>
           </div>
           <button
@@ -364,7 +363,7 @@ export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token 
                   className="inline-flex items-center justify-center gap-2 rounded-xl border border-blue-300 bg-white px-4 py-2 text-xs font-bold text-blue-800 hover:bg-blue-50 disabled:opacity-60"
                 >
                   {processingCampaign ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-                  {processingCampaign ? 'Procesando...' : 'Continuar campaña'}
+                  {processingCampaign ? 'Enviando lote...' : 'Enviar siguiente lote'}
                 </button>
               )}
             </div>
