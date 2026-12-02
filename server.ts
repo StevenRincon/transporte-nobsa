@@ -341,6 +341,7 @@ function getInitialData() {
     auditLogs: initialAuditLogs,
     emailCampaigns: [],
     emailCampaignDeliveries: [],
+    emailSuppressions: [],
   };
 }
 
@@ -362,6 +363,14 @@ interface DbSchema {
   auditLogs: any[];
   emailCampaigns: EmailCampaign[];
   emailCampaignDeliveries: EmailCampaignDelivery[];
+  emailSuppressions: EmailSuppression[];
+}
+
+interface EmailSuppression {
+  email: string;
+  reason: string;
+  addedAt: string;
+  source: 'manual' | 'automatic';
 }
 
 interface EmailCampaignDelivery {
@@ -390,6 +399,7 @@ interface EmailCampaign {
   failedCount: number;
   failedInscriptionIds: string[];
   skippedCount?: number;
+  suppressedCount?: number;
   failures?: EmailCampaignFailure[];
   status: 'RUNNING' | 'COMPLETED';
   lockUntil?: number;
@@ -400,6 +410,26 @@ interface EmailCampaign {
 
 function getEmailDeliveryKey(type: EmailCampaign['type'], inscriptionId: string, email: string) {
   return JSON.stringify([type, inscriptionId, email.trim().toLowerCase()]);
+}
+
+function findEmailSuppression(db: DbSchema, email: string) {
+  const normalizedEmail = email.trim().toLowerCase();
+  return db.emailSuppressions.find((entry) => entry.email.trim().toLowerCase() === normalizedEmail);
+}
+
+function suppressEmail(db: DbSchema, email: string, reason: string, source: EmailSuppression['source']) {
+  const normalizedEmail = email.trim().toLowerCase();
+  const existing = findEmailSuppression(db, normalizedEmail);
+  if (existing) return existing;
+
+  const suppression: EmailSuppression = {
+    email: normalizedEmail,
+    reason: reason.replace(/\s+/g, ' ').trim().slice(0, 300),
+    addedAt: new Date().toISOString(),
+    source,
+  };
+  db.emailSuppressions.push(suppression);
+  return suppression;
 }
 
 type StoredDbSchema = DbSchema & { _id: string };
@@ -439,6 +469,7 @@ function normalizeDatabase(parsed: unknown): DbSchema {
     auditLogs: Array.isArray(data.auditLogs) ? data.auditLogs : structuredClone(defaults.auditLogs),
     emailCampaigns: Array.isArray(data.emailCampaigns) ? data.emailCampaigns : [],
     emailCampaignDeliveries: Array.isArray(data.emailCampaignDeliveries) ? data.emailCampaignDeliveries : [],
+    emailSuppressions: Array.isArray(data.emailSuppressions) ? data.emailSuppressions : [],
   };
 
   const deliveryKeys = new Set(normalized.emailCampaignDeliveries.map((delivery) =>
@@ -771,6 +802,11 @@ app.post('/api/public/inscriptions/edit/request-code', asyncHandler(async (req, 
   if (!record || !record.guardian?.email) {
     return res.status(202).json({
       message: 'Si el registro tiene un correo de acudiente válido, recibirá allí un código de verificación.',
+    });
+  }
+  if (findEmailSuppression(db, record.guardian.email)) {
+    return res.status(409).json({
+      error: 'El correo registrado está bloqueado por un reporte de entrega fallida. Contacte a la Alcaldía para actualizarlo.',
     });
   }
 
@@ -1734,6 +1770,7 @@ function getCampaignSummary(campaign: EmailCampaign, inscriptions: any[]) {
     failedCount: campaign.failedCount,
     nextIndex: campaign.nextIndex,
     skippedCount: campaign.skippedCount ?? 0,
+    suppressedCount: campaign.suppressedCount ?? 0,
     failures,
     retryAfter: campaign.retryAfter,
   };
@@ -1763,14 +1800,94 @@ function isGmailAuthRateLimit(error: unknown) {
   return /Too many login attempts/i.test(message) && /454[\s-]*4\.7\.0/i.test(message);
 }
 
+function isPermanentRecipientRejection(error: unknown) {
+  if (!error || typeof error !== 'object') return false;
+  const mailError = error as { code?: unknown; responseCode?: unknown; command?: unknown };
+  return typeof mailError.responseCode === 'number' &&
+    mailError.responseCode >= 500 &&
+    mailError.responseCode < 600 &&
+    (mailError.code === 'EENVELOPE' || mailError.command === 'RCPT TO');
+}
+
 const EMAIL_CAMPAIGN_BATCH_SIZE = 5;
 const EMAIL_CAMPAIGN_LOCK_MS = 2 * 60 * 1000;
 const EMAIL_CAMPAIGN_AUTH_RETRY_DELAY_MS = 15 * 60 * 1000;
 
+app.post('/api/admin/communications/suppressions', authenticateToken, requireStaff, asyncHandler(async (req: AuthRequest, res: Response) => {
+  const db = getRequestDatabase(req);
+  const emails = req.body?.emails;
+  if (!Array.isArray(emails) || emails.length === 0 || emails.length > 500) {
+    return res.status(400).json({ error: 'Pegue una lista de entre 1 y 500 correos.' });
+  }
+  if (emails.some((email: unknown) => typeof email !== 'string')) {
+    return res.status(400).json({ error: 'La lista solo puede contener direcciones de correo.' });
+  }
+
+  const normalizedEmails = [...new Set(emails
+    .map((email: string) => email.trim().toLowerCase())
+    .filter(Boolean))];
+  const invalidEmails = normalizedEmails.filter((email) => !isValidEmail(email));
+  if (invalidEmails.length > 0) {
+    return res.status(400).json({
+      error: `Corrija los correos con formato inválido: ${invalidEmails.slice(0, 10).join(', ')}.`,
+    });
+  }
+  if (normalizedEmails.length === 0) {
+    return res.status(400).json({ error: 'Ingrese al menos un correo válido.' });
+  }
+
+  const added = normalizedEmails.filter((email) => !findEmailSuppression(db, email));
+  for (const email of added) {
+    suppressEmail(db, email, 'Agregado manualmente por reporte Mail Delivery Subsystem.', 'manual');
+  }
+  if (added.length > 0) {
+    logAudit(
+      db,
+      { name: req.user!.name, id: req.user!.id },
+      'BLOQUEO_CORREOS_REBOTADOS',
+      'USUARIO',
+      req.user!.id,
+      `Se agregaron ${added.length} direcciones a la lista de supresión.`
+    );
+    await saveDatabase(db);
+  }
+
+  return res.json({
+    addedCount: added.length,
+    suppressions: db.emailSuppressions,
+    message: added.length
+      ? `Se bloquearon ${added.length} correos. No recibirán campañas ni códigos de edición.`
+      : 'Todos los correos de la lista ya estaban bloqueados.',
+  });
+}));
+
+app.delete('/api/admin/communications/suppressions/:email', authenticateToken, requireStaff, asyncHandler(async (req: AuthRequest, res: Response) => {
+  const db = getRequestDatabase(req);
+  const email = req.params.email.trim().toLowerCase();
+  const index = db.emailSuppressions.findIndex((entry) => entry.email.trim().toLowerCase() === email);
+  if (index === -1) {
+    return res.status(404).json({ error: 'No se encontró ese correo en la lista de supresión.' });
+  }
+  db.emailSuppressions.splice(index, 1);
+  logAudit(
+    db,
+    { name: req.user!.name, id: req.user!.id },
+    'DESBLOQUEO_CORREO',
+    'USUARIO',
+    req.user!.id,
+    `Se retiró ${email} de la lista de supresión.`
+  );
+  await saveDatabase(db);
+  return res.json({ suppressions: db.emailSuppressions, message: 'El correo fue retirado de la lista de supresión.' });
+}));
+
 app.get('/api/admin/communications/summary', authenticateToken, requireStaff, (req: AuthRequest, res: Response) => {
   const db = getRequestDatabase(req);
-  const eligibleRecipients = db.inscriptions.filter((inscription: any) =>
+  const eligibleInscriptions = db.inscriptions.filter((inscription: any) =>
     inscription.status === 'CONTINUA' && isValidEmail(inscription.guardian?.email)
+  );
+  const suppressedRecipients = eligibleInscriptions.filter((inscription: any) =>
+    findEmailSuppression(db, inscription.guardian.email)
   ).length;
   const activeCampaign = [...db.emailCampaigns].reverse().find((campaign) => campaign.status === 'RUNNING');
   const latestCampaign = db.emailCampaigns.at(-1);
@@ -1778,7 +1895,9 @@ app.get('/api/admin/communications/summary', authenticateToken, requireStaff, (r
 
   res.setHeader('Cache-Control', 'no-store');
   return res.json({
-    eligibleRecipients,
+    eligibleRecipients: eligibleInscriptions.length - suppressedRecipients,
+    suppressedRecipients,
+    suppressions: db.emailSuppressions,
     mailProvider: mailSettings?.provider || null,
     activeCampaign: activeCampaign ? getCampaignSummary(activeCampaign, db.inscriptions) : null,
     latestCampaign: latestCampaign ? getCampaignSummary(latestCampaign, db.inscriptions) : null,
@@ -1792,6 +1911,9 @@ app.post('/api/admin/communications/test', authenticateToken, requireStaff, asyn
 
   if (!isValidEmail(email) || (type !== 'notice' && type !== 'receipt')) {
     return res.status(400).json({ error: 'Ingrese un correo válido y seleccione el tipo de prueba.' });
+  }
+  if (findEmailSuppression(db, email)) {
+    return res.status(409).json({ error: 'Ese correo está bloqueado por un reporte de entrega fallida y no puede recibir mensajes de prueba.' });
   }
 
   const settings = getSmtpSettings();
@@ -1852,22 +1974,28 @@ app.post('/api/admin/communications/campaigns', authenticateToken, requireStaff,
   const eligibleInscriptions = db.inscriptions.filter((inscription: any) =>
     inscription.status === 'CONTINUA' && isValidEmail(inscription.guardian?.email)
   );
+  const unsuppressedInscriptions = eligibleInscriptions.filter((inscription: any) =>
+    !findEmailSuppression(db, inscription.guardian.email)
+  );
   const sentKeys = new Set(db.emailCampaignDeliveries.map((delivery) =>
     getEmailDeliveryKey(delivery.type, delivery.inscriptionId, delivery.email)
   ));
-  const recipientIds = eligibleInscriptions
+  const recipientIds = unsuppressedInscriptions
     .filter((inscription: any) =>
       !sentKeys.has(getEmailDeliveryKey(type, inscription.id, inscription.guardian.email))
     )
     .map((inscription: any) => inscription.id);
-  const skippedCount = eligibleInscriptions.length - recipientIds.length;
+  const skippedCount = unsuppressedInscriptions.length - recipientIds.length;
+  const suppressedCount = eligibleInscriptions.length - unsuppressedInscriptions.length;
 
   if (eligibleInscriptions.length === 0) {
     return res.status(400).json({ error: 'No hay inscripciones de continuidad con un correo válido de acudiente.' });
   }
   if (recipientIds.length === 0) {
     return res.status(409).json({
-      error: 'Todos los destinatarios elegibles ya recibieron esta comunicación para esta inscripción. No se enviaron correos.',
+      error: suppressedCount > 0
+        ? 'No hay destinatarios nuevos: las direcciones restantes están bloqueadas o ya recibieron esta comunicación.'
+        : 'Todos los destinatarios elegibles ya recibieron esta comunicación para esta inscripción. No se enviaron correos.',
     });
   }
 
@@ -1882,6 +2010,7 @@ app.post('/api/admin/communications/campaigns', authenticateToken, requireStaff,
     failedCount: 0,
     failedInscriptionIds: [],
     skippedCount,
+    suppressedCount,
     status: 'RUNNING',
   };
   db.emailCampaigns.push(campaign);
@@ -1892,7 +2021,7 @@ app.post('/api/admin/communications/campaigns', authenticateToken, requireStaff,
     'INICIO_ENVIO_MASIVO_CORREOS',
     'USUARIO',
     campaign.id,
-    `Campaña ${type} iniciada para ${recipientIds.length} acudientes; ${skippedCount} destinatarios omitidos porque ya recibieron la comunicación.`
+    `Campaña ${type} iniciada para ${recipientIds.length} acudientes; ${skippedCount} ya atendidos y ${suppressedCount} bloqueados por entrega fallida.`
   );
   await saveDatabase(db);
 
@@ -1978,6 +2107,13 @@ app.post('/api/admin/communications/campaigns/:id/process', authenticateToken, r
       continue;
     }
 
+    if (findEmailSuppression(db, inscription.guardian.email)) {
+      campaign.suppressedCount = (campaign.suppressedCount ?? 0) + 1;
+      campaign.nextIndex += 1;
+      await saveDatabase(db);
+      continue;
+    }
+
     campaign.processing = { index, inscriptionId, email: inscription.guardian.email.trim() };
     campaign.lockUntil = Date.now() + EMAIL_CAMPAIGN_LOCK_MS;
     await saveDatabase(db);
@@ -2025,6 +2161,15 @@ app.post('/api/admin/communications/campaigns/:id/process', authenticateToken, r
 
       const reason = getMailFailureReason(error);
       recordCampaignFailure(campaign, inscriptionId, inscription.guardian?.email, reason);
+      if (isPermanentRecipientRejection(error)) {
+        suppressEmail(
+          db,
+          inscription.guardian.email,
+          `Rechazo permanente del servidor de correo: ${reason}`,
+          'automatic'
+        );
+        campaign.suppressedCount = (campaign.suppressedCount ?? 0) + 1;
+      }
       console.error('Falló un correo de la campaña:', {
         campaignId: campaign.id,
         inscriptionId,

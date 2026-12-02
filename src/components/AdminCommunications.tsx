@@ -1,6 +1,7 @@
 import React, { FormEvent, useEffect, useState } from 'react';
 import {
   AlertCircle,
+  Ban,
   CheckCircle2,
   Download,
   FileText,
@@ -9,6 +10,7 @@ import {
   RefreshCw,
   Send,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 
 type CampaignType = 'notice' | 'receipt';
@@ -17,6 +19,13 @@ interface CampaignFailure {
   email: string;
   reason: string;
   failedAt: string;
+}
+
+interface EmailSuppression {
+  email: string;
+  reason: string;
+  addedAt: string;
+  source: 'manual' | 'automatic';
 }
 
 interface Campaign {
@@ -30,10 +39,13 @@ interface Campaign {
   skippedCount: number;
   failures: CampaignFailure[];
   retryAfter?: number;
+  suppressedCount: number;
 }
 
 interface CommunicationsSummary {
   eligibleRecipients: number;
+  suppressedRecipients: number;
+  suppressions: EmailSuppression[];
   mailProvider: 'gmail' | 'smtp' | null;
   activeCampaign: Campaign | null;
   latestCampaign: Campaign | null;
@@ -47,9 +59,11 @@ export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token 
   const [summary, setSummary] = useState<CommunicationsSummary | null>(null);
   const [campaign, setCampaign] = useState<Campaign | null>(null);
   const [testEmail, setTestEmail] = useState('');
+  const [suppressionInput, setSuppressionInput] = useState('');
   const [testType, setTestType] = useState<CampaignType>('notice');
   const [loading, setLoading] = useState(true);
   const [sendingTest, setSendingTest] = useState(false);
+  const [savingSuppressions, setSavingSuppressions] = useState(false);
   const [startingCampaign, setStartingCampaign] = useState(false);
   const [processingCampaign, setProcessingCampaign] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -163,6 +177,60 @@ export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token 
     }
   };
 
+  const handleAddSuppressions = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const emails = [...new Set(
+      Array.from(
+        suppressionInput.matchAll(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi),
+        (match) => match[0].toLowerCase(),
+      ),
+    )];
+    if (!emails.length) {
+      setError('Pegue al menos un correo de la notificación de entrega fallida.');
+      return;
+    }
+
+    setSavingSuppressions(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const response = await fetch('/api/admin/communications/suppressions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ emails }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'No fue posible bloquear los correos.');
+      setSuppressionInput('');
+      await fetchSummary();
+      setMessage(data.message);
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : 'Error al actualizar la lista de supresión.');
+    } finally {
+      setSavingSuppressions(false);
+    }
+  };
+
+  const handleRemoveSuppression = async (email: string) => {
+    setError(null);
+    setMessage(null);
+    try {
+      const response = await fetch(`/api/admin/communications/suppressions/${encodeURIComponent(email)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'No fue posible desbloquear el correo.');
+      await fetchSummary();
+      setMessage(data.message);
+    } catch (removeError) {
+      setError(removeError instanceof Error ? removeError.message : 'Error al quitar el bloqueo.');
+    }
+  };
+
   const downloadFailureReport = (failedCampaign: Campaign) => {
     const escapeCsvCell = (value: string) => {
       const safeValue = /^[\s]*[=+\-@]/.test(value) ? `'${value}` : value;
@@ -212,7 +280,7 @@ export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token 
           </button>
         </div>
 
-        <div className="mt-5 grid gap-3 sm:grid-cols-2">
+        <div className="mt-5 grid gap-3 sm:grid-cols-3">
           <div className="rounded-xl border border-blue-100 bg-blue-50 p-4">
             <p className="text-xs font-bold uppercase tracking-wide text-blue-800">Destinatarios elegibles</p>
             <p className="mt-1 text-2xl font-black text-blue-950">
@@ -229,6 +297,15 @@ export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token 
             </p>
             <p className="mt-1 text-xs text-slate-600">
               Las campañas se procesan en lotes para informar el avance y reducir errores.
+            </p>
+          </div>
+          <div className="rounded-xl border border-amber-200 bg-amber-50 p-4">
+            <p className="text-xs font-bold uppercase tracking-wide text-amber-800">Direcciones bloqueadas</p>
+            <p className="mt-1 text-2xl font-black text-amber-950">
+              {loading ? '...' : summary?.suppressions.length ?? 0}
+            </p>
+            <p className="mt-1 text-xs text-amber-800">
+              {summary?.suppressedRecipients ?? 0} inscripciones elegibles afectadas; no recibirán comunicaciones
             </p>
           </div>
         </div>
@@ -286,6 +363,66 @@ export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token 
         <p className="mt-2 text-xs text-slate-500">
           La prueba de comprobante adjunta un PDF ficticio; no contiene datos de un estudiante real.
         </p>
+      </section>
+
+      <section className="rounded-2xl border border-amber-200 bg-amber-50/50 p-6 shadow-sm">
+        <div className="flex items-start gap-3">
+          <div className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-800">
+            <Ban className="h-5 w-5" />
+          </div>
+          <div>
+            <h3 className="font-bold text-slate-900">Bloquear correos con error de entrega</h3>
+            <p className="mt-1 text-sm leading-relaxed text-slate-700">
+              Copie aquí las direcciones que aparecen en los avisos “Mail Delivery Subsystem”. Las direcciones bloqueadas se omiten en todas las campañas y no recibirán códigos de edición. Gmail no comunica esos avisos diferidos a esta aplicación, por eso deben agregarse desde esta lista.
+            </p>
+          </div>
+        </div>
+        <form onSubmit={handleAddSuppressions} className="mt-4 space-y-3">
+          <textarea
+            value={suppressionInput}
+            onChange={(event) => setSuppressionInput(event.target.value)}
+            rows={3}
+            placeholder="correo1@gmail.com&#10;correo2@gmail.com"
+            className="w-full rounded-xl border border-amber-300 bg-white px-4 py-3 text-sm outline-none focus:border-amber-600 focus:ring-2 focus:ring-amber-100"
+          />
+          <button
+            type="submit"
+            disabled={savingSuppressions || !suppressionInput.trim()}
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-amber-700 px-4 py-2.5 text-sm font-bold text-white hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {savingSuppressions ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Ban className="h-4 w-4" />}
+            Bloquear direcciones
+          </button>
+        </form>
+
+        {!!summary?.suppressions.length && (
+          <div className="mt-5 overflow-hidden rounded-xl border border-amber-200 bg-white">
+            <div className="border-b border-amber-100 px-4 py-3 text-sm font-bold text-slate-800">
+              Lista de supresión ({summary.suppressions.length})
+            </div>
+            <ul className="divide-y divide-slate-100">
+              {summary.suppressions.map((suppression) => (
+                <li key={suppression.email} className="flex items-center justify-between gap-3 px-4 py-3">
+                  <div className="min-w-0">
+                    <p className="break-all text-sm font-semibold text-slate-800">{suppression.email}</p>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      {suppression.source === 'automatic' ? 'Rechazo permanente del servidor' : 'Agregado por funcionario'}
+                      {suppression.reason ? ` · ${suppression.reason}` : ''}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveSuppression(suppression.email)}
+                    aria-label={`Quitar bloqueo de ${suppression.email}`}
+                    className="flex-shrink-0 rounded-lg p-2 text-slate-500 hover:bg-red-50 hover:text-red-700"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </section>
 
       <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
@@ -347,6 +484,7 @@ export const AdminCommunications: React.FC<AdminCommunicationsProps> = ({ token 
                 <p className="mt-1 text-xs text-slate-600">
                   Procesados {campaign.nextIndex} de {campaign.total} · Enviados {campaign.sentCount} · Fallidos {campaign.failedCount}
                   {campaign.skippedCount > 0 && ` · Omitidos para evitar reenvíos ${campaign.skippedCount}`}
+                  {campaign.suppressedCount > 0 && ` · Bloqueados por error de entrega ${campaign.suppressedCount}`}
                 </p>
                 {campaign.retryAfter && (
                   <p className="mt-1 text-xs font-semibold text-amber-800">
